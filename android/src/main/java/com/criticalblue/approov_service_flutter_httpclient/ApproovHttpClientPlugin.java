@@ -25,6 +25,7 @@ import android.util.Log;
 import com.criticalblue.approovsdk.Approov;
 
 import java.net.URL;
+import java.net.URLConnection;
 import java.security.cert.Certificate;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -94,8 +95,11 @@ public class ApproovHttpClientPlugin implements FlutterPlugin, MethodCallHandler
     @Override
     public void run() {
       try {
-        // create the connection
-        HttpsURLConnection connection = (HttpsURLConnection) url.openConnection();
+        // create the connection, which must be HTTPS as only an HTTPS connection presents server certificates
+        URLConnection urlConnection = url.openConnection();
+        if (!(urlConnection instanceof HttpsURLConnection))
+          throw new IllegalArgumentException("Certificate fetch requires an HTTPS URL");
+        HttpsURLConnection connection = (HttpsURLConnection) urlConnection;
         connection.setConnectTimeout(FETCH_CERTIFICATES_TIMEOUT_MS);
         connection.connect();
 
