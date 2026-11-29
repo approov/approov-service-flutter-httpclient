@@ -155,6 +155,9 @@ class ApproovService {
   // mutex to control access to the initialization process
   static final _initMutex = Mutex();
 
+  // mutex held while a request sets its token binding value and fetches its token
+  static final _bindingMutex = Mutex();
+
   // future for the SDK initialization that should be awaited on before performing any other SDK operations
   static Future<void>? _futureInitialization = null;
 
@@ -2072,20 +2075,23 @@ class ApproovService {
     if (!shouldProcessApproov) return;
     final serviceMutator = mutator ?? _serviceMutator;
 
-    // update the data hash based on any token binding header that is present
-    String? bindingHeader = _bindingHeader;
-    if (bindingHeader != null) {
-      String? headerValue = request.headers.value(bindingHeader);
-      if (headerValue != null) await setDataHashInToken(headerValue);
+    // a WebSocket upgrade is sent untouched, with no token fetch, Approov headers, secure strings or
+    // signature, while its connection is still pinned
+    final upgrade = request.headers[HttpHeaders.upgradeHeader];
+    if ((upgrade != null) &&
+        upgrade.any((value) => value.toLowerCase() == "websocket")) {
+      Log.d("$TAG: WebSocket upgrade to ${request.uri.host} sent without Approov processing");
+      return;
     }
 
-    // request an Approov token for the URL the app wrote
+    // request an Approov token for the URL the app wrote, bound to the value of any token binding header
     final stopWatch = Stopwatch();
     stopWatch.start();
     final Uri requestUri = appUri ?? request.uri;
     final String host = requestUri.host;
     final String requestUrl = requestUri.toString();
-    ApproovTokenFetchResult fetchResult = await _fetchApproovToken(requestUrl);
+    ApproovTokenFetchResult fetchResult =
+        await _bindAndFetchToken(request, requestUrl);
 
     // provide information about the obtained token or error (note "approov token -check" can
     // be used to check the validity of the token and if you use token annotations they
@@ -2239,6 +2245,29 @@ class ApproovService {
             mutator.handleInterceptorProcessedRequest(request, requestMutations),
         mutator: serviceMutator,
         isRequestPath: true);
+  }
+
+  /// Fetches the token for a request, bound to the value of the token binding header if the request
+  /// carries it. The SDK holds one binding value for the process, so setting the value and fetching the
+  /// token are done under a lock, as otherwise two requests binding different values could each get a
+  /// token bound to the value of the other. Requests without a binding value fetch concurrently.
+  ///
+  /// @param request is the request that may carry the binding header
+  /// @param url is the URL to fetch the token for
+  /// @return the fetch result
+  /// @throws ApproovException if there was a problem
+  static Future<ApproovTokenFetchResult> _bindAndFetchToken(
+      HttpClientRequest request, String url) async {
+    final String? bindingHeader = _bindingHeader;
+    final String? bindingValue =
+        (bindingHeader != null) ? request.headers.value(bindingHeader) : null;
+    if (bindingValue == null) return await _fetchApproovToken(url);
+
+    // set the binding value and fetch the token, holding the lock across the two SDK calls only
+    return await _bindingMutex.protect(() async {
+      await setDataHashInToken(bindingValue);
+      return await _fetchApproovToken(url);
+    });
   }
 
   /// Logs by name each substitution header a request carries that is left unchanged because the request

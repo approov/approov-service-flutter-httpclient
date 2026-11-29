@@ -51,6 +51,13 @@ class _Harness {
   // the requests seen by the local server
   final List<_ServerRequest> requests = <_ServerRequest>[];
 
+  // the token binding value set in the SDK, and the value in force at each token fetch, by URL
+  String? bindingValue;
+  final Map<String, String?> fetchBindings = {};
+
+  // the time taken by each setDataHashInToken and token fetch call
+  Duration sdkDelay = Duration.zero;
+
   late HttpServer _server;
   late StreamSubscription<HttpRequest> _subscription;
 
@@ -150,8 +157,14 @@ class _Harness {
     calls.add(call);
     final args = (call.arguments is Map) ? call.arguments as Map : const {};
     switch (call.method) {
+      case 'setDataHashInToken':
+        bindingValue = args['data'] as String;
+        await Future<void>.delayed(sdkDelay);
+        return null;
       case 'fetchApproovToken':
         final url = args['url'] as String;
+        await Future<void>.delayed(sdkDelay);
+        fetchBindings[url] = bindingValue;
         await _deliver('${args['transactionID']}',
             tokenResults[url] ?? tokenResults['*']!);
         return null;
@@ -612,6 +625,51 @@ void main() {
           .toList();
       expect(probed,
           ['https://api.example.com/', 'https://api.example.com:8443/']);
+    });
+  });
+
+  group('token binding and WebSocket', () {
+    test('each request token is bound to its own binding value', () async {
+      await ApproovService.initialize('config');
+      ApproovService.setServiceMutator(_NoPinningMutator());
+      ApproovService.setBindingHeader('Authorization');
+      harness.sdkDelay = const Duration(milliseconds: 20);
+
+      final results = await Future.wait([
+        harness.send('https://api.example.com/a',
+            headers: {'Authorization': 'user-a'}),
+        harness.send('https://api.example.com/b',
+            headers: {'Authorization': 'user-b'}),
+      ]);
+
+      expect(results, [200, 200]);
+      expect(harness.fetchBindings['https://api.example.com/a'], 'user-a');
+      expect(harness.fetchBindings['https://api.example.com/b'], 'user-b');
+    });
+
+    test('a WebSocket upgrade is sent untouched but still pinned', () async {
+      await ApproovService.initialize('config');
+      ApproovService.addSubstitutionHeader('X-Api-Key', null);
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+      final client = harness.client();
+      addTearDown(client.close);
+
+      // the local server answers 200, so the upgrade itself fails after the request is sent
+      await WebSocket.connect('wss://api.example.com/ws',
+          headers: {'X-Api-Key': 'placeholder'},
+          customClient: client).then<Object?>((_) => null,
+          onError: (Object err) => err);
+
+      final request = harness.requests.single;
+      expect(request.header('Upgrade'), 'websocket');
+      expect(request.header('Approov-Token'), isNull);
+      expect(request.header('X-Api-Key'), 'placeholder');
+      expect(harness.methods, isNot(contains('fetchSecureString')));
+      expect(harness.methods, contains('fetchHostCertificates'),
+          reason: 'the connection is still pinned');
     });
   });
 
