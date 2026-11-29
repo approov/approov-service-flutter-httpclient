@@ -192,6 +192,18 @@ class _Harness {
   }
 }
 
+// HTTP client overrides whose clients cannot connect anywhere
+class _NoNetworkOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    final client = super.createHttpClient(context);
+    client.connectionFactory = (uri, proxyHost, proxyPort) =>
+        Future<ConnectionTask<Socket>>.error(
+            const SocketException('no network in this test'));
+    return client;
+  }
+}
+
 // a mutator that only skips pinning, so that its decisions are the standard ones
 class _NoPinningMutator extends ApproovServiceMutator {
   @override
@@ -516,6 +528,90 @@ void main() {
 
       await ApproovService.initialize('config');
       expect(await ApproovService.getLastARC(), '');
+    });
+  });
+
+  group('pinning', () {
+    int probes() => harness.methods
+        .where((method) => method == 'fetchHostCertificates')
+        .length;
+
+    test('a request before initialize is sent without Approov protection',
+        () async {
+      expect(await harness.send('https://api.example.com/path'), 200);
+
+      expect(harness.requests.single.header('Approov-Token'), isNull);
+      expect(harness.calls, isEmpty);
+    });
+
+    test('a request that is not https is neither probed nor pinned', () async {
+      await ApproovService.initialize('config');
+      harness.certificates = null;
+
+      expect(await harness.send('http://api.example.com/path'), 200);
+      expect(probes(), 0);
+    });
+
+    test('a host that is not an API domain is neither probed nor pinned',
+        () async {
+      await ApproovService.initialize('config');
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'UNKNOWN_URL'};
+      harness.certificates = null;
+
+      expect(await harness.send('https://other.example.com/path'), 200);
+      expect(probes(), 0);
+    });
+
+    test('an API domain that cannot be probed gets no connection', () async {
+      await ApproovService.initialize('config');
+      harness.certificates = null;
+
+      // the client that makes no connection is created with the ApproovHttpClient, so it is kept off the
+      // network here
+      final client = HttpOverrides.runWithHttpOverrides(
+          () => harness.client(), _NoNetworkOverrides());
+      addTearDown(client.close);
+      final failure = await harness
+          .send('https://api.example.com/path', using: client)
+          .then<Object?>((_) => null, onError: (Object err) => err);
+
+      expect(failure, isA<SocketException>());
+      expect(probes(), 1);
+      expect(harness.requests, isEmpty);
+    });
+
+    test('an API domain is found by its normalized host', () async {
+      await ApproovService.initialize('config');
+      harness.pins = {'API.Example.com.': <String>[]};
+
+      expect(await harness.send('https://api.example.com/path'), 200);
+      expect(probes(), 1);
+    });
+
+    test('the probe connects to the origin and its port is in the cache key',
+        () async {
+      await ApproovService.initialize('config');
+      final client = harness.client();
+      addTearDown(client.close);
+
+      expect(
+          await harness.send('https://api.example.com/a?key=secret',
+              using: client),
+          200);
+      expect(
+          await harness.send('https://api.example.com/b', using: client), 200);
+      expect(probes(), 1, reason: 'the same port is probed once');
+      expect(
+          await harness.send('https://api.example.com:8443/c', using: client),
+          200);
+      expect(probes(), 2, reason: 'another port is probed again');
+
+      final probed = harness
+          .argumentsOf('fetchHostCertificates')
+          .map((args) => args['url'])
+          .toList();
+      expect(probed,
+          ['https://api.example.com/', 'https://api.example.com:8443/']);
     });
   });
 

@@ -1938,10 +1938,9 @@ class ApproovService {
   /// @throws ApproovException if preparation callbacks fail
   static Future<_ApproovRequestPreparation> _prepareRequestForApproov(
       String method, Uri uri) async {
-    await _requireInitialized();
-    if (!_isApproovActive) {
-      // Bypass mode (empty initial config): skip Approov entirely for this
-      // real request. The mutator is deliberately never consulted for either
+    if (!(await _awaitProtectionForRequest())) {
+      // Before initialization or in bypass mode (empty initial config): skip
+      // Approov entirely for this real request. The mutator is deliberately never consulted for either
       // gate here - a custom ApproovServiceMutator must not be able to
       // re-enable token processing or pinning while running without a real
       // Approov config, so both flags are forced to false before any call
@@ -2615,15 +2614,30 @@ class ApproovService {
     return result;
   }
 
-  /// Retrieves the certificates in the chain for the specified URL. These may be cached based on the host
-  /// used in the URL (since the certificates are host rather than URL specific). If the certificates are
-  /// not cached then they are obtained at the platform level and we cache them so subsequent requests don't
-  /// require another probe.
+  /// Gets the key of the certificate cache for a host and port, as the probe connects to that port.
   ///
-  /// @param url for where to retrieve the certificates with a GET request
+  /// @param host is the host
+  /// @param port is the port
+  /// @return the cache key
+  static String _certificateCacheKey(String host, int port) {
+    return "${_normalizeHost(host)}:$port";
+  }
+
+  /// Retrieves the certificates in the chain for the specified URL. These are cached based on the host and
+  /// port used in the URL (since the certificates are not URL specific). If the certificates are not cached
+  /// then they are obtained at the platform level by probing the origin of the URL, without its path or
+  /// query, and we cache them so subsequent requests don't require another probe.
+  ///
+  /// @param requestUrl is the URL of the request whose host certificates are required
   /// @return a list of certificates (each as a Uint8list) for the host specified in the URL or null if an error occurred
-  static Future<List<Uint8List>?> _fetchHostCertificates(Uri url) async {
-    List<Uint8List>? hostCertificates = _hostCertificates[url.host];
+  static Future<List<Uint8List>?> _fetchHostCertificates(Uri requestUrl) async {
+    final url = Uri(
+        scheme: requestUrl.scheme,
+        host: requestUrl.host,
+        port: requestUrl.port,
+        path: "/");
+    final cacheKey = _certificateCacheKey(url.host, url.port);
+    List<Uint8List>? hostCertificates = _hostCertificates[cacheKey];
     if (hostCertificates == null) {
       // certificates are not cached so we need to fetch them
       await _requireInitialized();
@@ -2677,7 +2691,7 @@ class ApproovService {
             for (final cert in fetchedHostCertificates) {
               hostCertificates.add(cert as Uint8List);
             }
-            _hostCertificates[url.host] = hostCertificates;
+            _hostCertificates[cacheKey] = hostCertificates;
             Log.d(
                 "$TAG: $isolate fetchHostCertificates ${url.host} obtained ${hostCertificates.length} certificates");
           } else if (results.containsKey("Error")) {
@@ -2703,12 +2717,29 @@ class ApproovService {
     return hostCertificates;
   }
 
-  /// Removes the certificates for the specified host from the cache. This causes them to be retrieved over the
-  /// network the next time _fetchHostCertificates() is called.
+  /// Removes the certificates for the specified host and port from the cache. This causes them to be
+  /// retrieved over the network the next time _fetchHostCertificates() is called.
   ///
   /// @param host is the host for which to remove the certificates (e.g. "www.example.com")
-  static Future<void> _removeCertificates(String host) async {
-    _hostCertificates[host] = null;
+  /// @param port is the port for which to remove the certificates
+  static void _removeCertificates(String host, int port) {
+    _hostCertificates.remove(_certificateCacheKey(host, port));
+  }
+
+  /// Waits for any initialization in progress before a request is processed and determines if Approov
+  /// protection applies. A request made before initialize is sent without Approov protection, while a
+  /// request made while initialize is in progress waits for it.
+  ///
+  /// @return true if Approov protection is active, false otherwise
+  /// @throws ApproovException if the initialization that was awaited failed
+  static Future<bool> _awaitProtectionForRequest() async {
+    final initialization = _futureInitialization;
+    if (initialization == null) {
+      Log.d("$TAG: request made before initialize, sent without Approov protection");
+      return false;
+    }
+    await initialization;
+    return _isApproovActive;
   }
 
   /// Computes the SHA256 digest of the Subject Public Key Info (SPKI) of an ASN1.DER encoded certificate.
@@ -3278,9 +3309,10 @@ class ApproovHttpClient implements HttpClient {
     // reset host certificates and delegate pinned HttpClient for the host to force
     // them to be recreated
     Log.d("$TAG: pinning failure callback for $host");
-    ApproovService._removeCertificates(host);
+    ApproovService._removeCertificates(host, port);
+    final normalizedHost = ApproovService._normalizeHost(host);
     _delegatePinnedHttpClients
-        .removeWhere((key, _) => key == host || key.startsWith('$host|'));
+        .removeWhere((key, _) => key.startsWith('$normalizedHost|'));
 
     // call any user defined function for its side effects only (as we are going to reject anyway)
     Function(X509Certificate cert, String host, int port)?
@@ -3293,8 +3325,10 @@ class ApproovHttpClient implements HttpClient {
     return false;
   }
 
-  /// Create an HTTP client with pinning enabled for the given host if so configured in Approov. The state for the new
-  /// HTTP client is copied from the current delegate.
+  /// Create an HTTP client with pinning enabled for the given host if so configured in Approov. The host
+  /// certificates are only probed, and the pins only checked, for an https URL whose host is an Approov API
+  /// domain. Any other request goes through an unpinned client. The state for the new HTTP client is
+  /// copied from the current delegate.
   ///
   /// @param url for which to set up pinning
   /// @param shouldApplyPinning is true to apply pinning setup, false to bypass
@@ -3303,49 +3337,35 @@ class ApproovHttpClient implements HttpClient {
     Uri url, {
     required bool shouldApplyPinning,
   }) async {
-    // enusre the SDK has been initialized at this point
-    await ApproovService._requireInitialized();
-
-    if (!shouldApplyPinning) {
+    // a request made before initialization, in bypass mode, that is not https, or for which the mutator
+    // skips pinning goes through an unpinned client
+    String isolate = ApproovService._isRootIsolate ? "root" : "background";
+    final bool isProtected = await ApproovService._awaitProtectionForRequest();
+    if (!isProtected || !shouldApplyPinning || (url.scheme != "https")) {
       final unpinnedHttpClient = HttpClient();
       _copyClientState(unpinnedHttpClient);
-      String isolate = ApproovService._isRootIsolate ? "root" : "background";
-      Log.d("$TAG: $isolate client ready for ${url.host}, pinning bypassed");
+      Log.d("$TAG: $isolate client ready for ${url.host}, pinning not applied");
       return unpinnedHttpClient;
     }
 
-    // prefetch the host certificates for the URL so this can be done in parallel with the token fetch
+    // check if the URL matches one of the exclusion regexs
     final stopWatch = Stopwatch();
     stopWatch.start();
-    final futureHostCerts = ApproovService._fetchHostCertificates(url);
-    final certStartTime = stopWatch.elapsedMilliseconds;
-
-    // check if the URL matches one of the exclusion regexs
-    bool isExcluded = false;
     String urlString = url.toString();
-    for (RegExp regExp in ApproovService._exclusionURLRegexs.values) {
-      if (regExp.hasMatch(urlString)) isExcluded = true;
-    }
+    final bool isExcluded = ApproovService._isExcludedUrl(urlString);
 
     // perform an Approov token fetching unless the URL is excluded
-    int tokenStartTime = 0;
-    int tokenFinishTime = 0;
     Map<dynamic, dynamic> allPins = {};
-    String isolate = ApproovService._isRootIsolate ? "root" : "background";
     if (isExcluded) {
       // get whatever pins we currently have without forcing a fetch of new ones
       allPins = await ApproovService.getPins("public-key-sha256");
     } else {
-      // start the process of fetching an Approov token to get the latest configuration
-      final futureApproovToken = ApproovService._fetchApproovToken(urlString);
-      tokenStartTime = stopWatch.elapsedMilliseconds - certStartTime;
-
-      // wait on the Approov token fetching to complete - but note we do not fail if a token fetch was not possible
-      ApproovTokenFetchResult fetchResult = await futureApproovToken;
-      tokenFinishTime =
-          stopWatch.elapsedMilliseconds - tokenStartTime - certStartTime;
+      // fetch an Approov token to get the latest configuration - but note we do not fail if a token fetch
+      // was not possible
+      ApproovTokenFetchResult fetchResult =
+          await ApproovService._fetchApproovToken(urlString);
       Log.d(
-          "$TAG: $isolate pinning setup fetch token for ${url.host}: ${fetchResult.tokenFetchStatus.name}, certStart ${certStartTime}ms, tokenStart ${tokenStartTime}ms, tokenFinish ${tokenFinishTime}ms");
+          "$TAG: $isolate pinning setup fetch token for ${url.host}: ${fetchResult.tokenFetchStatus.name}, ${stopWatch.elapsedMilliseconds}ms");
 
       // if the config has changed then fetch a new configuration which will cause the configuration epoch to change
       // across all isolates, which will cause pinned delegate clients to be cleared since the pins may have changed
@@ -3382,22 +3402,38 @@ class ApproovHttpClient implements HttpClient {
       }
     }
 
-    // get any pins defined for the host domain
-    List pins = List.empty();
-    if (allPins[url.host] != null) {
-      // get the pins for the host
-      pins = (allPins[url.host] as List);
-
-      // if there are no pins for the host domain then we use any associated with the managed trust roots instead - note
-      // this means that this will only be applied to domains added in Approov
-      if (pins.isEmpty && (allPins["*"] != null)) pins = (allPins["*"] as List);
+    // get any pins defined for the host domain, looked up by the normalized host so that neither a pin key
+    // nor a request spelled with a different case or a trailing dot escapes the pins
+    final String host = ApproovService._normalizeHost(url.host);
+    List? hostPins;
+    for (final entry in allPins.entries) {
+      final domain = entry.key;
+      if ((domain is String) &&
+          (domain != "*") &&
+          (ApproovService._normalizeHost(domain) == host)) {
+        hostPins = (entry.value as List?) ?? const [];
+        break;
+      }
+    }
+    if (hostPins == null) {
+      // a host that is not an Approov API domain is neither probed nor pinned
+      final unpinnedHttpClient = HttpClient();
+      _copyClientState(unpinnedHttpClient);
+      Log.d("$TAG: $isolate client ready for ${url.host}, not an Approov API domain");
+      return unpinnedHttpClient;
     }
 
-    // get the fetched certificates and just force a no connection if they couldn't be obtained
-    List<Uint8List>? hostCerts = await futureHostCerts;
+    // if there are no pins for the host domain then we use any associated with the managed trust roots instead - note
+    // this means that this will only be applied to domains added in Approov
+    List pins = hostPins;
+    if (pins.isEmpty && (allPins["*"] != null)) pins = (allPins["*"] as List);
+
+    // get the certificates for the host and just force a no connection if they couldn't be obtained
+    final certStartTime = stopWatch.elapsedMilliseconds;
+    List<Uint8List>? hostCerts =
+        await ApproovService._fetchHostCertificates(url);
     if (hostCerts == null) {
-      Log.d(
-          "$TAG: $isolate cannot get certificates by probing ${approovLoggableURL(url.toString())}");
+      Log.d("$TAG: $isolate cannot get certificates by probing ${url.host}");
       return null;
     }
 
@@ -3418,12 +3454,8 @@ class ApproovHttpClient implements HttpClient {
           await ApproovService._pinnedSecurityContext(
               url.host, approovPins, hostCerts);
       newHttpClient = HttpClient(context: securityContext);
-      final pinningFinishTime = stopWatch.elapsedMilliseconds -
-          tokenFinishTime -
-          tokenStartTime -
-          certStartTime;
       Log.d(
-          "$TAG: $isolate client ready for ${url.host}, pinningFinish ${pinningFinishTime}ms");
+          "$TAG: $isolate client ready for ${url.host}, pinningFinish ${stopWatch.elapsedMilliseconds - certStartTime}ms");
     }
 
     // copy state to the new delegate HttpClient
@@ -3433,13 +3465,14 @@ class ApproovHttpClient implements HttpClient {
     return newHttpClient;
   }
 
-  /// Creates the delegate cache key for a request host and pinning mode.
+  /// Creates the delegate cache key for a request host, scheme, port and pinning mode.
   ///
   /// @param url is the request URL used to derive host cache identity
   /// @param shouldApplyPinning indicates the requested pinning mode
   /// @return cache key used for delegate client lookup
   String _delegateCacheKey(Uri url, bool shouldApplyPinning) {
-    return "${url.host}|p:${shouldApplyPinning ? 1 : 0}";
+    final host = ApproovService._normalizeHost(url.host);
+    return "$host|${url.scheme}|${url.port}|p:${shouldApplyPinning ? 1 : 0}";
   }
 
   /// Copies `HttpClient` configuration state from this wrapper to a delegate.
