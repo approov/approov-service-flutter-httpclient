@@ -489,8 +489,8 @@ class ApproovServiceMutator {
   ///
   /// The result decides the Approov headers and the message signing, never the secure strings, which are
   /// only substituted for `SUCCESS` and `UNPROTECTED_URL`. Note that for a failure on a host that is not
-  /// an Approov API domain the request is sent untouched whatever this returns, unless the
-  /// implementation throws its own exception.
+  /// an Approov API domain, or for `BAD_URL`, the request is sent untouched whatever this returns, unless
+  /// the implementation throws its own exception.
   ///
   /// @param approovResults is the interceptor token fetch result
   /// @param url is the request URL being processed
@@ -603,7 +603,8 @@ class _AlwaysProceedMutator extends ApproovServiceMutator {
         // continue without any headers for unprotected URLs
         return false;
       default:
-        // SUCCESS adds the token, while any failure proceeds with an empty token header or the status
+        // SUCCESS adds the token, while any failure other than BAD_URL proceeds with an empty token
+        // header or the status
         return true;
     }
   }

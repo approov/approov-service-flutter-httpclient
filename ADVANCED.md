@@ -47,7 +47,8 @@ ApproovService.setServiceMutator(ApproovServiceMutator.ALWAYS_PROCEED);
 | `UNKNOWN_URL` | proceeds unchanged | same |
 | `NO_APPROOV_SERVICE` | proceeds with an empty token header (or the status), any trace header and no secure strings | same |
 | `NO_NETWORK`, `POOR_NETWORK`, `MITM_DETECTED` | fails with `ApproovNetworkException`, which your app can retry. With `setUseApproovStatusIfNoToken(true)` it proceeds with the status in the token header | proceeds with an empty token header (or the status), any trace header and no secure strings |
-| any other status, such as `INTERNAL_ERROR` or `BAD_URL` | fails with `ApproovException` | proceeds with an empty token header (or the status), any trace header and no secure strings |
+| `BAD_URL`, such as for a URL that is not `https` | fails with `ApproovException` | proceeds unchanged |
+| any other status, such as `INTERNAL_ERROR` | fails with `ApproovException` | proceeds with an empty token header (or the status), any trace header and no secure strings |
 
 This table applies to your API domains only. A failed token fetch for any other host sends the request unchanged under both standard mutators. A request that goes ahead after a failed token fetch is not signed.
 

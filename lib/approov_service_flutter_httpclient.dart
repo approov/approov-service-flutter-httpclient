@@ -2152,9 +2152,9 @@ class ApproovService {
   /// Adds Approov to the given request. An Approov token is fetched for the URL the app wrote and the
   /// protection its status allows is applied: on a token-protected API (SUCCESS) the token and trace
   /// headers, the secure strings and any message signature; and on a failure status the service mutator
-  /// lets proceed the token header with an empty token or the status and any trace header. A failure
-  /// for a host that is not an Approov API domain leaves the request untouched, unless the app's own
-  /// mutator aborts it.
+  /// lets proceed the token header with an empty token or the status and any trace header. A `BAD_URL`
+  /// failure, or a failure for a host that is not an Approov API domain, leaves the request untouched,
+  /// unless the mutator aborts it.
   ///
   /// @param request is the HttpClientRequest to which Approov is being added
   /// @param pendingBodyBytes holds any buffered body bytes available before the request is sent, or null for streaming
@@ -2239,6 +2239,13 @@ class ApproovService {
     if (failure && !proceedWithHeaders) {
       // the mutator decided to send the request untouched on a failure status, so it also carries no
       // secure strings
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}, proceeding with no Approov header");
+      _logUndeliveredHeaders(request, requestUri, status);
+      return;
+    }
+    if (status == ApproovTokenFetchStatus.BAD_URL) {
+      // the SDK does not protect this URL, for example because it is not https, so a request that
+      // proceeds is sent as the app wrote it
       Log.d("$TAG: Approov token fetch for $host: ${status.name}, proceeding with no Approov header");
       _logUndeliveredHeaders(request, requestUri, status);
       return;

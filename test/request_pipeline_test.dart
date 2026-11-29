@@ -427,6 +427,60 @@ void main() {
       expect(harness.requests.single.header('Authorization'), 'Bearer');
     });
 
+    test('ALWAYS_PROCEED sends a BAD_URL request as the app wrote it',
+        () async {
+      ApproovService.setServiceMutator(ApproovServiceMutator.ALWAYS_PROCEED);
+      ApproovService.addSubstitutionHeader('X-Api-Key', 'Key ');
+      ApproovService.addSubstitutionQueryParam('key');
+      ApproovService.enableMessageSigning(defaultFactory: _accountFactory());
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'BAD_URL',
+        'TraceID': 'trace-5',
+      };
+      const url = 'http://api.example.com/path?key=placeholder';
+      const headers = {'X-Api-Key': 'Key placeholder', 'X-App': 'value'};
+
+      // the request as the app wrote it, sent by a plain client
+      final plain = HttpClient();
+      plain.connectionFactory = (uri, proxyHost, proxyPort) =>
+          Socket.startConnect(InternetAddress.loopbackIPv4, harness.port);
+      final plainRequest = await plain.openUrl('GET', Uri.parse(url));
+      headers.forEach(plainRequest.headers.set);
+      await (await plainRequest.close()).drain<void>();
+      plain.close();
+      final expected = harness.requests.removeLast();
+
+      for (final useStatus in [false, true]) {
+        ApproovService.setUseApproovStatusIfNoToken(useStatus);
+
+        expect(await harness.send(url, headers: headers), 200,
+            reason: 'status flag $useStatus');
+
+        final request = harness.requests.last;
+        expect(request.uri, expected.uri, reason: 'status flag $useStatus');
+        expect(request.headers, expected.headers,
+            reason: 'status flag $useStatus');
+      }
+      expect(harness.methods, isNot(contains('fetchSecureString')));
+      expect(harness.methods, isNot(contains('getAccountMessageSignature')));
+    });
+
+    test('CLOSE_FAILURE fails a BAD_URL request to an API domain', () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'BAD_URL'};
+
+      final failure = await harness
+          .send('http://api.example.com/path')
+          .then<Object?>((_) => null, onError: (Object err) => err);
+
+      expect(failure.runtimeType, ApproovException);
+      expect((failure as ApproovException).cause, contains('BAD_URL'));
+      expect(harness.requests, isEmpty);
+    });
+
     test('UNKNOWN_URL and UNPROTECTED_URL get no Approov header', () async {
       for (final status in ['UNKNOWN_URL', 'UNPROTECTED_URL']) {
         harness.tokenResults['*'] = {

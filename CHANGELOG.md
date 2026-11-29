@@ -11,6 +11,7 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - `NO_APPROOV_SERVICE` sends the token header with an empty token after any prefix, and the trace header when the SDK gives a trace ID.
 - `setUseApproovStatusIfNoToken(true)` puts the status name in the token header. Under `CLOSE_FAILURE` it also lets `NO_NETWORK`, `POOR_NETWORK` and `MITM_DETECTED` go ahead.
 - A failed token fetch only affects requests to your Approov API domains. Requests to other hosts are sent unchanged.
+- The package sends a request that goes ahead after a `BAD_URL` token fetch, such as a request that is not `https`, as your app wrote it. It adds no token header, trace header, secure strings or signature.
 - A failed secure string fetch no longer fails the request. The status name replaces the key, such as `X-Api-Key: REJECTED`. `UNKNOWN_KEY` and an empty secure string leave the value as your app wrote it. See [secure strings](ADVANCED.md#secure-strings).
 - Secure strings are substituted only over `https`. Each occurrence of a query parameter is substituted, and the rest of the query keeps its encoding. `substituteQueryParam` uses the same rules, without the `https` check.
 - A request sent before `initialize` goes out without Approov protection, and the package logs a warning once. 3.5.8 threw an exception. A request sent while `initialize` runs waits for it, also when `initialize` leaves bypass mode.
