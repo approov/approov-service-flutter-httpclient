@@ -278,7 +278,13 @@ The package follows redirects itself and protects each one for its target. Heade
 
 `followRedirects` and `maxRedirects` on the request work as in `dart:io`.
 
-<!-- redirect limits -->
+The package follows a redirect only where dart:io does. It follows `GET` and `HEAD` on 301, 302, 303, 307 and 308. It follows a `POST` only on 303, as a `GET` with no body. A request body is never sent again.
+
+When `followRedirects` is `false`, a call to `response.redirect()` also goes through the package, so that the new request is protected for its target.
+
+The package does not substitute secure strings in the query of a redirect target, as the server supplied that URL.
+
+The header names on a redirect keep the case that your app used.
 
 ## Service mutators
 

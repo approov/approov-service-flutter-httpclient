@@ -7,7 +7,7 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - The minimum versions are Android API level 23 and iOS 12.0.
 - **Breaking:** `ApproovLogLevel` has the new values `INFO` and `DEBUG`. A `switch` over all values must handle them.
 - **Breaking:** An `ApproovException` that your own mutator hook throws while the package processes a request reaches your app as an `ApproovException` that names the hook. Your exception is in its `error`. The exceptions of the standard decisions keep their types.
-- An error from the Approov SDK or a mutator hook while the package processes a request fails the request with an `ApproovException`.
+- An error from the Approov SDK or a mutator hook while the package processes a request fails the request with an `ApproovException`. The original error is in its `error`.
 - `NO_APPROOV_SERVICE` sends the token header with an empty token after any prefix, and the trace header when the SDK gives a trace ID.
 - `setUseApproovStatusIfNoToken(true)` puts the status name in the token header. Under `CLOSE_FAILURE` it also lets `NO_NETWORK`, `POOR_NETWORK` and `MITM_DETECTED` go ahead.
 - A failed token fetch only affects requests to your Approov API domains. Requests to other hosts are sent unchanged.
@@ -16,6 +16,7 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - A request sent before `initialize` goes out without Approov protection. 3.5.8 threw an exception. A request sent while `initialize` runs waits for it.
 - `getLastARC()` makes no token fetch. It returns the ARC of the last fetch, or `""`.
 - The package adds no Approov token, secure strings or signature to a WebSocket upgrade request. Pinning still applies.
+- The package follows redirects itself. It protects each redirect for its own target with a new token, pin check, secure strings and signature. The headers that the package added are not sent to the target. `response.redirects` lists the redirects. See [redirects](ADVANCED.md#redirects).
 - Logged URLs and exception messages leave out the user info, query and fragment.
 - Message signatures take `created` and `expires` from `getServerAdjustedCurrentTimeMS()`.
 - A request can carry the install and the account signature, as the members `install` and `account` of the `Signature` and `Signature-Input` headers. A signature that cannot be produced is left out.
