@@ -470,25 +470,44 @@ class ApproovService {
     );
   }
 
-  /// Invokes a mutator callback with consistent async and error normalization.
+  /// Invokes a hook of the service mutator, handling sync and async implementations the same way.
   ///
-  /// All callback invocations are wrapped in [Future.sync] so both sync and async
-  /// callback implementations are handled uniformly. Non-Approov exceptions are
-  /// normalized to [ApproovException].
+  /// An error that is not an [ApproovException] is logged naming the hook and converted to an
+  /// [ApproovException] with the original as its `error`. On the request path an [ApproovException] is
+  /// only passed through unchanged if a standard decision of [ApproovServiceMutator] raised it; one that
+  /// the app's own hook raised is converted in the same way. For a direct method, such as fetchToken, an
+  /// [ApproovException] is always passed through unchanged.
   ///
-  /// @param callback is the mutator callback to invoke
-  /// @return callback result value
-  /// @throws ApproovException for callback failures
-  static Future<T> _invokeMutator<T>(
-      FutureOr<T> Function(ApproovServiceMutator mutator) callback) async {
-    final mutator = _serviceMutator;
+  /// @param hook is the name of the hook, for the log and the exception message
+  /// @param callback is the call into the mutator
+  /// @param mutator is the mutator to call, or null for the one currently installed
+  /// @param isRequestPath is true if the hook is called while a request is processed
+  /// @return the result of the hook
+  /// @throws ApproovException if the hook fails
+  static Future<T> _invokeMutator<T>(String hook,
+      FutureOr<T> Function(ApproovServiceMutator mutator) callback,
+      {ApproovServiceMutator? mutator, bool isRequestPath = false}) async {
+    final selectedMutator = mutator ?? _serviceMutator;
     try {
-      return await Future.sync(() => callback(mutator));
-    } on ApproovException {
-      rethrow;
+      return await Future.sync(() => callback(selectedMutator));
+    } on ApproovException catch (err) {
+      if (!isRequestPath || isApproovStandardDecision(err)) rethrow;
+      throw _mutatorFailure(hook, err);
     } catch (err) {
-      throw ApproovException("Mutator error: $err");
+      throw _mutatorFailure(hook, err);
     }
+  }
+
+  /// Converts an error thrown by a hook of the service mutator into an [ApproovException] with the
+  /// original as its `error`, logged at error level naming the hook.
+  ///
+  /// @param hook is the name of the hook
+  /// @param err is the error the hook threw
+  /// @return the exception to throw
+  static ApproovException _mutatorFailure(String hook, Object err) {
+    final message = "ApproovServiceMutator.$hook failed: $err";
+    Log.e("$TAG: $message");
+    return ApproovException(message, error: err);
   }
 
   /// Initialize the Approov SDK. This must be called prior to any other methods on the ApproovService.
@@ -943,15 +962,14 @@ class ApproovService {
     _bindingHeader = header;
   }
 
-  /// Sets the service mutator callbacks that customize Approov behavior.
-  ///
-  /// Passing null restores [ApproovServiceMutator.DEFAULT].
+  /// Sets the service mutator that makes the decisions in the Approov flows, such as
+  /// [ApproovServiceMutator.CLOSE_FAILURE] or [ApproovServiceMutator.ALWAYS_PROCEED], or your own
+  /// subclass. Passing null restores [ApproovServiceMutator.DEFAULT], which is CLOSE_FAILURE.
   ///
   /// @param mutator is the mutator implementation, or null to reset to default
   static void setServiceMutator(ApproovServiceMutator? mutator) {
     _serviceMutator = mutator ?? ApproovServiceMutator.DEFAULT;
-    Log.d(
-        "$TAG: Applied ApproovServiceMutator: ${_serviceMutator.runtimeType}");
+    Log.d("$TAG: setServiceMutator $_serviceMutator");
   }
 
   /// Gets the currently configured service mutator.
@@ -1108,7 +1126,7 @@ class ApproovService {
       throw ApproovException('$err');
     }
 
-    await _invokeMutator(
+    await _invokeMutator("handlePrecheckResult",
         (mutator) => mutator.handlePrecheckResult(fetchResult));
   }
 
@@ -1334,7 +1352,7 @@ class ApproovService {
     String isolate = _isRootIsolate ? "root" : "background";
     Log.d("$TAG: $isolate fetchToken for $url: ${fetchResult.loggableToken}");
 
-    await _invokeMutator(
+    await _invokeMutator("handleFetchTokenResult",
         (mutator) => mutator.handleFetchTokenResult(fetchResult));
     return fetchResult.token;
   }
@@ -1510,8 +1528,8 @@ class ApproovService {
       throw ApproovException('$err');
     }
 
-    await _invokeMutator((mutator) =>
-        mutator.handleFetchSecureStringResult(fetchResult, type, key));
+    await _invokeMutator("handleFetchSecureStringResult",
+        (mutator) => mutator.handleFetchSecureStringResult(fetchResult, type, key));
     return fetchResult.secureString;
   }
 
@@ -1582,7 +1600,7 @@ class ApproovService {
       throw ApproovException('$err');
     }
 
-    await _invokeMutator(
+    await _invokeMutator("handleFetchCustomJWTResult",
         (mutator) => mutator.handleFetchCustomJWTResult(fetchResult));
 
     // provide the custom JWT
@@ -1776,8 +1794,9 @@ class ApproovService {
         throw ApproovException('$err');
       }
 
-      final shouldSubstitute = await _invokeMutator((mutator) =>
-          mutator.handleInterceptorQueryParamSubstitutionResult(
+      final shouldSubstitute = await _invokeMutator(
+          "handleInterceptorQueryParamSubstitutionResult",
+          (mutator) => mutator.handleInterceptorQueryParamSubstitutionResult(
               fetchResult, queryParameter));
       final secureString = fetchResult.secureString;
       if (shouldSubstitute &&
@@ -1832,9 +1851,13 @@ class ApproovService {
     }
     final snapshot = _requestSnapshotFromUri(method, uri, const {});
     final shouldProcessApproov = await _invokeMutator(
-        (mutator) => mutator.handleInterceptorShouldProcessRequest(snapshot));
+        "handleInterceptorShouldProcessRequest",
+        (mutator) => mutator.handleInterceptorShouldProcessRequest(snapshot),
+        isRequestPath: true);
     final shouldApplyPinning = await _invokeMutator(
-        (mutator) => mutator.handlePinningShouldProcessRequest(snapshot));
+        "handlePinningShouldProcessRequest",
+        (mutator) => mutator.handlePinningShouldProcessRequest(snapshot),
+        isRequestPath: true);
 
     final requestMutations = ApproovRequestMutations();
     var effectiveUri = uri;
@@ -1956,11 +1979,17 @@ class ApproovService {
       Log.d("$TAG: $isolate updateRequest, dynamic configuration update");
     }
 
-    final continueProcessing = await _invokeMutator((mutator) =>
-        mutator.handleInterceptorFetchTokenResult(fetchResult, requestUrl));
+    final continueProcessing = await _invokeMutator(
+        "handleInterceptorFetchTokenResult",
+        (mutator) =>
+            mutator.handleInterceptorFetchTokenResult(fetchResult, requestUrl),
+        isRequestPath: true);
     if (!continueProcessing) {
-      await _invokeMutator((mutator) =>
-          mutator.handleInterceptorProcessedRequest(request, requestMutations));
+      await _invokeMutator(
+          "handleInterceptorProcessedRequest",
+          (mutator) =>
+              mutator.handleInterceptorProcessedRequest(request, requestMutations),
+          isRequestPath: true);
       return;
     }
 
@@ -2037,9 +2066,11 @@ class ApproovService {
           throw ApproovException('$err');
         }
 
-        final shouldSubstitute = await _invokeMutator((mutator) =>
-            mutator.handleInterceptorHeaderSubstitutionResult(
-                secureStringFetchResult, header));
+        final shouldSubstitute = await _invokeMutator(
+            "handleInterceptorHeaderSubstitutionResult",
+            (mutator) => mutator.handleInterceptorHeaderSubstitutionResult(
+                secureStringFetchResult, header),
+            isRequestPath: true);
         final secureString = secureStringFetchResult.secureString;
         if (shouldSubstitute &&
             secureStringFetchResult.tokenFetchStatus ==
@@ -2082,8 +2113,11 @@ class ApproovService {
       }
     }
 
-    await _invokeMutator((mutator) =>
-        mutator.handleInterceptorProcessedRequest(request, requestMutations));
+    await _invokeMutator(
+        "handleInterceptorProcessedRequest",
+        (mutator) =>
+            mutator.handleInterceptorProcessedRequest(request, requestMutations),
+        isRequestPath: true);
   }
 
   static Future<void> _applyMessageSigning(
@@ -2735,13 +2769,24 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   Future _updateRequestIfRequired() async {
     if (!_requestUpdated) {
       final Uint8List? pendingBodyBytes = _snapshotPendingBodyBytes();
-      // update the request while the headers can still be mutated
-      await ApproovService._updateRequest(
-        _delegateRequest,
-        pendingBodyBytes,
-        shouldProcessApproov: _shouldProcessApproov,
-        requestMutations: _requestMutations,
-      );
+      // update the request while the headers can still be mutated; a failure aborts the delegate request,
+      // so that it is never sent, and any error that is not an ApproovException is converted to one
+      try {
+        await ApproovService._updateRequest(
+          _delegateRequest,
+          pendingBodyBytes,
+          shouldProcessApproov: _shouldProcessApproov,
+          requestMutations: _requestMutations,
+        );
+      } catch (err, stackTrace) {
+        final ApproovException failure = (err is ApproovException)
+            ? err
+            : ApproovException("Approov request update failed: $err",
+                error: err);
+        if (failure != err) Log.e("${ApproovService.TAG}: ${failure.cause}");
+        _delegateRequest.abort(failure, stackTrace);
+        throw failure;
+      }
       _requestUpdated = true;
 
       // now perform any pending write operations

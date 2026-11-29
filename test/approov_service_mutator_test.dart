@@ -43,129 +43,137 @@ void main() {
     );
   });
 
-  test(
-      'default mutator token callback handles network and unprotected statuses',
+  test('CLOSE_FAILURE is the default mutator and DEFAULT is the same object',
       () {
-    final mutator = ApproovServiceMutator.DEFAULT;
-    expect(
-      mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.SUCCESS), 'https://api.example.com'),
-      isTrue,
-    );
-    expect(
-      mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.UNPROTECTED_URL),
-          'https://api.example.com'),
-      isFalse,
-      reason: 'a URL the SDK does not protect must not be mutated at all - no '
-          'token, and no secure-string substitution',
-    );
-    expect(
-      () => mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.NO_NETWORK),
-          'https://api.example.com'),
-      throwsA(isA<ApproovNetworkException>()),
-    );
-    // setUseApproovStatusIfNoToken(true) is a backend-visibility feature and must
-    // never decide whether a request is allowed to continue. The default mutator
-    // is fail-closed for every status except SUCCESS and NO_APPROOV_SERVICE.
-    expect(
-      () => mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.NO_NETWORK,
-              useApproovStatusIfNoToken: true),
-          'https://api.example.com'),
-      throwsA(isA<ApproovNetworkException>()),
-    );
-    expect(
-      () => mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.POOR_NETWORK,
-              useApproovStatusIfNoToken: true),
-          'https://api.example.com'),
-      throwsA(isA<ApproovNetworkException>()),
-    );
-    expect(
-      () => mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.MITM_DETECTED,
-              useApproovStatusIfNoToken: true),
-          'https://api.example.com'),
-      throwsA(isA<ApproovNetworkException>()),
-      reason: 'enabling the status fallback must never let a request continue '
-          'after the SDK reported MITM_DETECTED',
-    );
-    expect(
-      () => mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.MITM_DETECTED),
-          'https://api.example.com'),
-      throwsA(isA<ApproovNetworkException>()),
-    );
-    expect(
-      () => mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.POOR_NETWORK),
-          'https://api.example.com'),
-      throwsA(isA<ApproovNetworkException>()),
-    );
-    expect(
-      // NO_APPROOV_SERVICE proceeds, matching approov-service-okhttp: the request
-      // goes out unmodified rather than failing during an Approov outage.
-      mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.NO_APPROOV_SERVICE,
-              useApproovStatusIfNoToken: true),
-          'https://api.example.com'),
-      isTrue,
-    );
-    expect(
-      mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.NO_APPROOV_SERVICE),
-          'https://api.example.com'),
-      isTrue,
-      reason: 'the status alone decides this, not the fallback flag',
-    );
+    expect(ApproovServiceMutator.DEFAULT,
+        same(ApproovServiceMutator.CLOSE_FAILURE));
+    expect(ApproovService.getServiceMutator(),
+        same(ApproovServiceMutator.CLOSE_FAILURE));
+    ApproovService.setServiceMutator(ApproovServiceMutator.ALWAYS_PROCEED);
+    ApproovService.setServiceMutator(null);
+    expect(ApproovService.getServiceMutator(),
+        same(ApproovServiceMutator.CLOSE_FAILURE));
   });
 
-  test('default mutator handles header and query substitution statuses', () {
-    final mutator = ApproovServiceMutator.DEFAULT;
+  test('standard mutators name themselves', () {
+    expect(ApproovServiceMutator.CLOSE_FAILURE.toString(),
+        'ApproovServiceMutator.CLOSE_FAILURE');
+    expect(ApproovServiceMutator.ALWAYS_PROCEED.toString(),
+        'ApproovServiceMutator.ALWAYS_PROCEED');
+  });
+
+  test('CLOSE_FAILURE token hook decides every status', () {
+    final mutator = ApproovServiceMutator.CLOSE_FAILURE;
+    const url = 'https://api.example.com/path?key=secret#frag';
+    for (final status in ApproovTokenFetchStatus.values) {
+      for (final useStatus in [false, true]) {
+        final result = _result(status, useApproovStatusIfNoToken: useStatus);
+        switch (status) {
+          case ApproovTokenFetchStatus.SUCCESS:
+          case ApproovTokenFetchStatus.NO_APPROOV_SERVICE:
+            expect(mutator.handleInterceptorFetchTokenResult(result, url),
+                isTrue,
+                reason: '$status proceeds');
+            break;
+          case ApproovTokenFetchStatus.UNKNOWN_URL:
+          case ApproovTokenFetchStatus.UNPROTECTED_URL:
+            expect(mutator.handleInterceptorFetchTokenResult(result, url),
+                isFalse,
+                reason: '$status gets no Approov header');
+            break;
+          case ApproovTokenFetchStatus.NO_NETWORK:
+          case ApproovTokenFetchStatus.POOR_NETWORK:
+          case ApproovTokenFetchStatus.MITM_DETECTED:
+            if (useStatus) {
+              expect(mutator.handleInterceptorFetchTokenResult(result, url),
+                  isTrue,
+                  reason: '$status proceeds when the status is sent');
+            } else {
+              expect(() => mutator.handleInterceptorFetchTokenResult(result, url),
+                  throwsA(isA<ApproovNetworkException>()));
+            }
+            break;
+          default:
+            expect(
+                () => mutator.handleInterceptorFetchTokenResult(result, url),
+                throwsA(predicate((e) =>
+                    (e.runtimeType == ApproovException) &&
+                    ((e as ApproovException).cause ==
+                        'Approov token fetch for https://api.example.com/path: ${status.name}'))),
+                reason: '$status throws with a loggable URL');
+        }
+      }
+    }
+  });
+
+  test('ALWAYS_PROCEED token hook proceeds on every failure', () {
+    final mutator = ApproovServiceMutator.ALWAYS_PROCEED;
+    for (final status in ApproovTokenFetchStatus.values) {
+      final expected = (status != ApproovTokenFetchStatus.UNKNOWN_URL) &&
+          (status != ApproovTokenFetchStatus.UNPROTECTED_URL);
+      expect(
+          mutator.handleInterceptorFetchTokenResult(
+              _result(status), 'https://api.example.com/'),
+          expected,
+          reason: '$status');
+    }
+  });
+
+  test('standard substitution hooks never throw', () {
+    for (final mutator in [
+      ApproovServiceMutator.CLOSE_FAILURE,
+      ApproovServiceMutator.ALWAYS_PROCEED
+    ]) {
+      for (final status in ApproovTokenFetchStatus.values) {
+        final expected = status == ApproovTokenFetchStatus.SUCCESS;
+        expect(
+            mutator.handleInterceptorHeaderSubstitutionResult(
+                _result(status), 'X-Api-Key'),
+            expected,
+            reason: '$mutator header $status');
+        expect(
+            mutator.handleInterceptorQueryParamSubstitutionResult(
+                _result(status), 'api_key'),
+            expected,
+            reason: '$mutator query $status');
+      }
+    }
+  });
+
+  test('ALWAYS_PROCEED direct method hooks still throw', () {
+    final mutator = ApproovServiceMutator.ALWAYS_PROCEED;
     expect(
-      mutator.handleInterceptorHeaderSubstitutionResult(
-          _result(ApproovTokenFetchStatus.SUCCESS), 'Authorization'),
-      isTrue,
-    );
+        () => mutator
+            .handlePrecheckResult(_result(ApproovTokenFetchStatus.REJECTED)),
+        throwsA(isA<ApproovRejectionException>()));
     expect(
-      mutator.handleInterceptorHeaderSubstitutionResult(
-          _result(ApproovTokenFetchStatus.UNKNOWN_KEY), 'Authorization'),
-      isFalse,
-    );
+        () => mutator
+            .handleFetchTokenResult(_result(ApproovTokenFetchStatus.NO_NETWORK)),
+        throwsA(isA<ApproovNetworkException>()));
     expect(
-      mutator.handleInterceptorQueryParamSubstitutionResult(
-          _result(ApproovTokenFetchStatus.UNKNOWN_KEY), 'api_key'),
-      isFalse,
-    );
-    // NO_APPROOV_SERVICE fails closed on both substitution paths. The §3
-    // carve-out that lets this status proceed covers the TOKEN fetch, where "no
-    // token, backend decides" is a coherent degraded state; there is no
-    // equivalent for a secret, because the only alternative to failing is
-    // sending the placeholder as the credential - a wrong secret rather than an
-    // absent one, with nothing for the app to retry on. Matches
-    // approov-service-okhttp, approov-service-urlsession and
-    // approov-service-nsurlsession.
+        () => mutator.handleFetchSecureStringResult(
+            _result(ApproovTokenFetchStatus.REJECTED), 'lookup', 'key'),
+        throwsA(isA<ApproovRejectionException>()));
     expect(
-      () => mutator.handleInterceptorHeaderSubstitutionResult(
-          _result(ApproovTokenFetchStatus.NO_APPROOV_SERVICE), 'Authorization'),
-      throwsA(isA<ApproovException>()),
-    );
-    expect(
-      () => mutator.handleInterceptorQueryParamSubstitutionResult(
-          _result(ApproovTokenFetchStatus.NO_APPROOV_SERVICE), 'api_key'),
-      throwsA(isA<ApproovException>()),
-    );
-    // the fallback flag does not turn substitution back into a proceed either:
-    // it is a token-header visibility control, never a substitution decision
-    expect(
-      () => mutator.handleInterceptorHeaderSubstitutionResult(
-          _result(ApproovTokenFetchStatus.NO_APPROOV_SERVICE,
-              useApproovStatusIfNoToken: true),
-          'Authorization'),
-      throwsA(isA<ApproovException>()),
-    );
+        () => mutator.handleFetchCustomJWTResult(
+            _result(ApproovTokenFetchStatus.INTERNAL_ERROR)),
+        throwsA(isA<ApproovException>()));
+    expect(mutator.handlePinningShouldProcessRequest(_snapshot()), isTrue,
+        reason: 'pinning still applies');
+  });
+
+  test('ApproovException carries an optional original error', () {
+    final original = StateError('boom');
+    final plain = ApproovException('message');
+    expect(plain.cause, 'message');
+    expect(plain.error, isNull);
+    expect(ApproovException('message', error: original).error, same(original));
+    expect(ApproovNetworkException('net', error: original).error,
+        same(original));
+    final rejection =
+        ApproovRejectionException('rejected', 'ARC', 'reasons', error: original);
+    expect(rejection.error, same(original));
+    expect(rejection.arc, 'ARC');
   });
 
   test('mutator methods can be async', () async {
@@ -193,6 +201,15 @@ void main() {
     ApproovService.setUseApproovStatusIfNoToken(false);
     expect(ApproovService.getUseApproovStatusIfNoToken(), isFalse);
   });
+}
+
+ApproovRequestSnapshot _snapshot() {
+  return ApproovRequestSnapshot(
+    requestMethod: 'GET',
+    uri: Uri.parse('https://api.example.com/'),
+    headers: const {},
+    isURLExcluded: false,
+  );
 }
 
 class _RecordingMutator extends ApproovServiceMutator {
