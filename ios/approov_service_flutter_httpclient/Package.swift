@@ -4,13 +4,13 @@ import PackageDescription
 let package = Package(
     name: "approov_service_flutter_httpclient",
     platforms: [
-        .iOS("11.0")
+        .iOS("12.0")
     ],
     products: [
         .library(name: "approov-service-flutter-httpclient", targets: ["approov_service_flutter_httpclient"])
     ],
     dependencies: [
-        .package(url: "https://github.com/approov/approov-ios-sdk.git", "3.5.3"..<"3.6.0")
+        .package(url: "https://github.com/approov/approov-ios-sdk.git", "3.7.0"..<"3.8.0")
     ],
     targets: [
         .target(
