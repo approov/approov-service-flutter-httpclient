@@ -767,7 +767,7 @@ class ApproovService {
           Log.d("$TAG: $isolate initialization complete");
         } catch (err, stack) {
           Log.e("$TAG: $isolate initialization exception $err: $stack");
-          throw ApproovException('$err');
+          throw ApproovException('$err', error: err);
         }
 
         if (config.isNotEmpty) {
@@ -928,7 +928,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('setDevKey', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1200,7 +1200,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('fetchSecureString', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
 
     // if we are running in a background isolate then we cannot receive callbacks
@@ -1253,7 +1253,7 @@ class ApproovService {
       Log.d("$TAG: getDeviceID: $deviceID");
       return deviceID;
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1404,7 +1404,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('setDataHashInToken', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1506,7 +1506,7 @@ class ApproovService {
     } on MissingPluginException {
       return await _getLegacyMessageSignature(message);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1545,7 +1545,7 @@ class ApproovService {
       // The internal helper signals every failure as StateError, including
       // "not supported on this platform"; surface it in this API's own currency
       // so callers catch one exception type across the whole service layer.
-      throw ApproovException('getInstallMessageSignature: $err');
+      throw ApproovException('getInstallMessageSignature: $err', error: err);
     }
   }
 
@@ -1644,7 +1644,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('fetchSecureString', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
 
     // if we are running in a background isolate then we cannot receive callbacks
@@ -1718,7 +1718,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('fetchCustomJWT', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
 
     // if we are running in a background isolate then we cannot receive callbacks
@@ -1773,7 +1773,7 @@ class ApproovService {
       _configEpoch = await _invokeFgMethod('getConfigEpoch');
       return config;
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1804,7 +1804,7 @@ class ApproovService {
       Map pins = await _invokeBgMethod('getPins', arguments);
       return pins;
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -2955,7 +2955,7 @@ class ApproovService {
           return null;
         }
       } catch (err) {
-        throw ApproovException('$err');
+        throw ApproovException('$err', error: err);
       }
     }
     return hostCertificates;
