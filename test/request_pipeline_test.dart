@@ -393,6 +393,92 @@ void main() {
     });
   });
 
+  group('secure string headers', () {
+    setUp(() async {
+      await ApproovService.initialize('config');
+      ApproovService.addSubstitutionHeader('X-Api-Key', 'Key ');
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+    });
+
+    test('a token-protected API gets the secure string', () async {
+      expect(
+          await harness.send('https://api.example.com/path',
+              headers: {'X-Api-Key': 'Key placeholder'}),
+          200);
+
+      final request = harness.requests.single;
+      expect(request.header('X-Api-Key'), 'Key real-secret');
+      expect(request.header('Approov-Token'), 'approov-token');
+    });
+
+    test('a secrets-only API gets the secure string and no token', () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'UNPROTECTED_URL'};
+
+      expect(
+          await harness.send('https://api.example.com/path',
+              headers: {'X-Api-Key': 'Key placeholder'}),
+          200);
+
+      final request = harness.requests.single;
+      expect(request.header('X-Api-Key'), 'Key real-secret');
+      expect(request.header('Approov-Token'), isNull);
+    });
+
+    test('a request that is not https keeps the placeholder', () async {
+      expect(
+          await harness.send('http://api.example.com/path',
+              headers: {'X-Api-Key': 'Key placeholder'}),
+          200);
+
+      expect(harness.requests.single.header('X-Api-Key'), 'Key placeholder');
+      expect(harness.methods, isNot(contains('fetchSecureString')));
+    });
+
+    test('a failed token fetch keeps the placeholder', () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'NO_APPROOV_SERVICE'};
+
+      expect(
+          await harness.send('https://api.example.com/path',
+              headers: {'X-Api-Key': 'Key placeholder'}),
+          200);
+
+      expect(harness.requests.single.header('X-Api-Key'), 'Key placeholder');
+      expect(harness.methods, isNot(contains('fetchSecureString')));
+    });
+
+    test('a failed secure string fetch writes its status after the prefix',
+        () async {
+      for (final mutator in [
+        ApproovServiceMutator.CLOSE_FAILURE,
+        ApproovServiceMutator.ALWAYS_PROCEED
+      ]) {
+        ApproovService.setServiceMutator(mutator);
+        harness.secureStrings['placeholder'] = {'TokenFetchStatus': 'REJECTED'};
+
+        expect(
+            await harness.send('https://api.example.com/path',
+                headers: {'X-Api-Key': 'Key placeholder'}),
+            200);
+
+        expect(harness.requests.last.header('X-Api-Key'), 'Key REJECTED',
+            reason: '$mutator');
+      }
+    });
+
+    test('a value that is not a secure string key is left as written',
+        () async {
+      expect(
+          await harness.send('https://api.example.com/path',
+              headers: {'X-Api-Key': 'Key not-a-key'}),
+          200);
+
+      expect(harness.requests.single.header('X-Api-Key'), 'Key not-a-key');
+    });
+  });
+
   group('mutator errors', () {
     test('a non-Approov error from a hook becomes an ApproovException',
         () async {

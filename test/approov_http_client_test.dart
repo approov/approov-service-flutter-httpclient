@@ -9,10 +9,6 @@ import 'package:approov_service_flutter_httpclient/src/structured_fields.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-// Logger's static listener API is how the level of a service-layer log line can be
-// asserted: for a skip that leaves a placeholder in the request, the log is the only
-// evidence the decision was taken.
-import 'package:logger/logger.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -1033,15 +1029,9 @@ void main() {
             'matching what the signature actually covers');
   });
 
-  test('a mutator-allowed substitution skip is logged at error level', () async {
-    // The placeholder travels where a credential belongs and no exception is
-    // raised, so this log is the only evidence the decision was taken
-    // Asserting the level matters: the default
-    // logging level is WARNING, so a debug or info line would be invisible.
-    final captured = <LogEvent>[];
-    void listener(LogEvent event) => captured.add(event);
-    Logger.addLogListener(listener);
-    addTearDown(() => Logger.removeLogListener(listener));
+  test('a failed secure string fetch writes its status in place of the value',
+      () async {
+    // the status is the evidence for the backend of why no secure string was sent
 
     channelHandler = (MethodCall call) async {
       switch (call.method) {
@@ -1052,8 +1042,6 @@ void main() {
             fgChannel.name,
             fgChannel.codec.encodeMethodCall(MethodCall('response', {
               'TransactionID': args['transactionID'],
-              // REJECTED would fail the request under the default policy; the
-              // custom mutator below overrides that and lets it through.
               'TokenFetchStatus': 'REJECTED',
               'Token': '',
               'SecureString': null,
@@ -1083,16 +1071,7 @@ void main() {
         Uri.parse('https://example.com/resource?api_key=placeholder-value'),
         'api_key');
 
-    expect(rewritten.queryParameters['api_key'], 'placeholder-value',
-        reason: 'the mutator declined, so the placeholder must survive');
-    final errors = captured
-        .where((event) => event.level == Level.error)
-        .map((event) => event.message.toString())
-        .where((message) => message.contains('query substitution for api_key'))
-        .toList();
-    expect(errors, isNotEmpty,
-        reason: 'a skip that leaves the placeholder on a failing status must be '
-            'logged at error level, since nothing else records it');
+    expect(rewritten.queryParameters['api_key'], 'REJECTED');
   });
 
   test('token binding hash is set (and awaited) before the token fetch',

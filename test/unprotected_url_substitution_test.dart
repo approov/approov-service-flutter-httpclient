@@ -1,13 +1,6 @@
-// Regression cover for a URL the
-// Approov SDK does not protect must be forwarded without tokens, trace headers, message signing or
-// **string substitutions**.
-//
-// Two paths used to violate that. The default mutator returned true for UNPROTECTED_URL, which let
-// header substitution run after the token fetch; and automatic query substitution ran before any
-// token fetch could classify the URL at all, because dart:io fixes a request's URI at openUrl()
-// time. Either one could resolve a secure string into a request bound for a host Approov neither
-// tokenizes nor pins - the MitM exposure that approov-service-okhttp's default mutator calls out
-// explicitly when it returns false for the same statuses.
+// Query substitution runs before the request is opened, as dart:io fixes the URL then, so the URL the
+// app wrote is classified with a token fetch first. A secure string is only substituted for a
+// token-protected (SUCCESS) or secrets-only (UNPROTECTED_URL) API over https.
 
 import 'package:approov_service_flutter_httpclient/approov_service_flutter_httpclient.dart';
 import 'package:flutter/services.dart';
@@ -62,9 +55,7 @@ void main() {
     );
   }
 
-  test('the default mutator skips mutation for an unprotected URL', () {
-    // The gate that keeps header substitution off unprotected hosts: _updateRequest returns as soon
-    // as this is false, before it reaches the substitution loop.
+  test('the default mutator adds no Approov header for an unprotected URL', () {
     final mutator = ApproovServiceMutator.DEFAULT;
     expect(
       mutator.handleInterceptorFetchTokenResult(
@@ -87,14 +78,44 @@ void main() {
     );
   });
 
-  test('query substitution is skipped for an unprotected URL', () async {
+  test('query substitution runs for a secrets-only URL', () async {
+    fgHandler = (MethodCall call) async {
+      final args = call.arguments as Map;
+      if (call.method == 'fetchApproovToken') {
+        await deliver('${args['transactionID']}', {
+          'TokenFetchStatus': 'UNPROTECTED_URL',
+          'Token': '',
+        });
+      } else if (call.method == 'fetchSecureString') {
+        await deliver('${args['transactionID']}', {
+          'TokenFetchStatus': 'SUCCESS',
+          'Token': '',
+          'SecureString': 'resolved-secret',
+        });
+      }
+      return null;
+    };
+
+    await ApproovService.initialize('real-config');
+    ApproovService.addSubstitutionQueryParam('api_key');
+
+    final preparation = await ApproovService.prepareRequestForApproovForTesting(
+        'GET', Uri.parse('https://secrets.example.com/?api_key=secret-id'));
+
+    expect(preparation.uri.queryParameters['api_key'], 'resolved-secret');
+    expect(preparation.requestMutations.substitutionQueryParamKeys,
+        contains('api_key'));
+  });
+
+  test('query substitution is skipped for a URL not added to Approov',
+      () async {
     final methods = <String>[];
     fgHandler = (MethodCall call) async {
       methods.add(call.method);
       if (call.method == 'fetchApproovToken') {
         final args = call.arguments as Map;
         await deliver('${args['transactionID']}', {
-          'TokenFetchStatus': 'UNPROTECTED_URL',
+          'TokenFetchStatus': 'UNKNOWN_URL',
           'Token': '',
         });
       }
@@ -105,13 +126,101 @@ void main() {
     ApproovService.addSubstitutionQueryParam('api_key');
 
     final preparation = await ApproovService.prepareRequestForApproovForTesting(
-        'GET', Uri.parse('https://unprotected.example.com/?api_key=secret-id'));
+        'GET', Uri.parse('https://unknown.example.com/?api_key=secret-id'));
 
-    expect(preparation.uri.queryParameters['api_key'], 'secret-id',
-        reason: 'the placeholder must be left untouched for an unprotected URL');
+    expect(preparation.uri.queryParameters['api_key'], 'secret-id');
     expect(methods, isNot(contains('fetchSecureString')),
-        reason: 'no secure string may even be fetched for an unprotected URL');
+        reason: 'no secure string may be fetched for a URL not added to Approov');
     expect(preparation.requestMutations.substitutionQueryParamKeys, isEmpty);
+  });
+
+  test('query substitution is skipped for a URL that is not https', () async {
+    final methods = <String>[];
+    fgHandler = (MethodCall call) async {
+      methods.add(call.method);
+      if (call.method == 'fetchApproovToken') {
+        final args = call.arguments as Map;
+        await deliver('${args['transactionID']}', {
+          'TokenFetchStatus': 'SUCCESS',
+          'Token': 'approov-token',
+        });
+      }
+      return null;
+    };
+
+    await ApproovService.initialize('real-config');
+    ApproovService.addSubstitutionQueryParam('api_key');
+
+    final preparation = await ApproovService.prepareRequestForApproovForTesting(
+        'GET', Uri.parse('http://protected.example.com/?api_key=secret-id'));
+
+    expect(preparation.uri.queryParameters['api_key'], 'secret-id');
+    expect(methods, isNot(contains('fetchSecureString')));
+  });
+
+  test('every occurrence is substituted and the query keeps its encoding',
+      () async {
+    final classified = <String>[];
+    fgHandler = (MethodCall call) async {
+      final args = call.arguments as Map;
+      if (call.method == 'fetchApproovToken') {
+        classified.add(args['url'] as String);
+        await deliver('${args['transactionID']}', {
+          'TokenFetchStatus': 'SUCCESS',
+          'Token': 'approov-token',
+        });
+      } else if (call.method == 'fetchSecureString') {
+        final key = args['key'] as String;
+        await deliver('${args['transactionID']}', {
+          'TokenFetchStatus': (key == 'unknown') ? 'UNKNOWN_KEY' : 'SUCCESS',
+          'Token': '',
+          'SecureString': (key == 'unknown') ? null : 'secret-for-$key',
+        });
+      }
+      return null;
+    };
+
+    await ApproovService.initialize('real-config');
+    ApproovService.addSubstitutionQueryParam('api_key');
+
+    const written =
+        'https://protected.example.com/p?a=x%2Fy&api_key=one&b=1+2&api_key=unknown&api_key=two#frag';
+    final preparation = await ApproovService.prepareRequestForApproovForTesting(
+        'GET', Uri.parse(written));
+
+    expect(preparation.uri.query,
+        'a=x%2Fy&api_key=secret-for-one&b=1+2&api_key=unknown&api_key=secret-for-two');
+    expect(preparation.uri.fragment, 'frag');
+    expect(classified, [written],
+        reason: 'the URL is classified as the app wrote it');
+  });
+
+  test('a failed secure string fetch writes its status in the query', () async {
+    fgHandler = (MethodCall call) async {
+      final args = call.arguments as Map;
+      if (call.method == 'fetchApproovToken') {
+        await deliver('${args['transactionID']}', {
+          'TokenFetchStatus': 'SUCCESS',
+          'Token': 'approov-token',
+        });
+      } else if (call.method == 'fetchSecureString') {
+        await deliver('${args['transactionID']}', {
+          'TokenFetchStatus': 'REJECTED',
+          'Token': '',
+        });
+      }
+      return null;
+    };
+
+    await ApproovService.initialize('real-config');
+    ApproovService.addSubstitutionQueryParam('api_key');
+
+    final preparation = await ApproovService.prepareRequestForApproovForTesting(
+        'GET', Uri.parse('https://protected.example.com/?api_key=secret-id'));
+
+    expect(preparation.uri.queryParameters['api_key'], 'REJECTED');
+    expect(preparation.requestMutations.substitutionQueryParamKeys, isEmpty,
+        reason: 'only parameters given a secure string are recorded');
   });
 
   test('query substitution still runs for a protected URL', () async {

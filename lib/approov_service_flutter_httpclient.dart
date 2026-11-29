@@ -422,29 +422,48 @@ class ApproovService {
     return false;
   }
 
-  /// Logs a substitution that was skipped, leaving the placeholder in the outgoing
-  /// request.
+  /// Gets the value written in place of a placeholder whose secure string fetch failed while the request
+  /// continues, which is the status name, such as "REJECTED". SUCCESS has none, as it substitutes the
+  /// secure string. UNKNOWN_KEY has none either: the value is not a secure string key, so it is left as
+  /// the app wrote it.
   ///
-  /// The placeholder then travels where a credential belongs, and no exception is
-  /// raised, so this log is the only evidence the decision was taken.
-  /// Level depends on who decided: `UNKNOWN_KEY` is
-  /// the default mutator reporting a key this account does not define, which is a
-  /// configuration state and logged at warning. Any other status can only reach here
-  /// because a custom mutator overrode a policy that would otherwise have failed the
-  /// request, so it is logged at error.
-  ///
-  /// @param operation describes the substitution for the log line
-  /// @param fetchResult is the secure string fetch result that was skipped
-  static void _logSubstitutionSkipped(
-      String operation, ApproovTokenFetchResult fetchResult) {
+  /// @param fetchResult is the secure string fetch result
+  /// @return the status to write in place of the placeholder, or null for SUCCESS and UNKNOWN_KEY
+  static String? _failureStatusValue(ApproovTokenFetchResult fetchResult) {
     final status = fetchResult.tokenFetchStatus;
-    final message = "$TAG: $operation skipped on ${status.name} - the "
-        "placeholder is left in the request and no error is raised";
-    if (status == ApproovTokenFetchStatus.UNKNOWN_KEY) {
-      Log.w(message);
+    if ((status == ApproovTokenFetchStatus.SUCCESS) ||
+        (status == ApproovTokenFetchStatus.UNKNOWN_KEY)) {
+      return null;
+    }
+    return status.name;
+  }
+
+  /// Determines why a request whose token fetch returned the given status receives no secure strings,
+  /// since they are only sent to a token-protected (SUCCESS) or secrets-only (UNPROTECTED_URL) API over
+  /// https.
+  ///
+  /// @param uri is the request URL
+  /// @param status is the token fetch status
+  /// @return the reason, or null if secure strings may be substituted
+  static String? _undeliveredReason(Uri uri, ApproovTokenFetchStatus status) {
+    if (uri.scheme != "https") return "request is not https";
+    if ((status == ApproovTokenFetchStatus.SUCCESS) ||
+        (status == ApproovTokenFetchStatus.UNPROTECTED_URL)) {
+      return null;
+    }
+    return "token fetch status ${status.name}";
+  }
+
+  /// Logs a placeholder that is left in place, as a warning for a configuration problem (the request is
+  /// not https) or at debug level otherwise. A value is never logged.
+  ///
+  /// @param uri is the request URL
+  /// @param message is the log message
+  static void _logPlaceholderLeft(Uri uri, String message) {
+    if (uri.scheme != "https") {
+      Log.w("$TAG: $message");
     } else {
-      Log.e("$message (a custom mutator allowed a status the default policy "
-          "fails on)");
+      Log.d("$TAG: $message");
     }
   }
 
@@ -984,10 +1003,11 @@ class ApproovService {
   /// Adds the name of a header which should be subject to secure strings substitution. This
   /// means that if the header is present then the value will be used as a key to look up a
   /// secure string value which will be substituted into the header value instead. This allows
-  /// easy migration to the use of secure strings. Note that this should be done on initialization
-  /// rather than for every request as it will require a new OkHttpClient to be built. A required
-  /// prefix may be specified to deal with cases such as the use of "Bearer " prefixed before values
-  /// in an authorization header.
+  /// easy migration to the use of secure strings. A required prefix may be specified to deal with
+  /// cases such as the use of "Bearer " prefixed before values in an authorization header. Note that a
+  /// secure string is only substituted into a request sent over https to a token-protected or
+  /// secrets-only API. If the secure string fetch fails and the request proceeds, the fetch status name
+  /// (such as "REJECTED") replaces the placeholder after the prefix.
   ///
   /// @param header is the header to be marked for substitution
   /// @param requiredPrefix is any required prefix to the value being substituted or null if not required
@@ -1009,19 +1029,17 @@ class ApproovService {
 
   /// Adds a query parameter key for automatic secure string substitution.
   ///
-  /// When this key is present in an outgoing URL, the existing value is treated
-  /// as a secure string key and replaced using [substituteQueryParam] before the
-  /// request is opened.
+  /// When this key is present in an outgoing URL, the existing value is treated as a secure string key
+  /// and replaced before the request is opened. Every occurrence of the key in the query is
+  /// substituted. Note that a secure string is only substituted into a request sent over https to a
+  /// token-protected or secrets-only API. If the secure string fetch fails and the request proceeds, the
+  /// fetch status name (such as "REJECTED") becomes the value instead.
   ///
   /// @param key is the query parameter key to register for substitution
   static void addSubstitutionQueryParam(String key) {
     Log.d("$TAG: addSubstitutionQueryParam $key");
-    try {
-      final pattern = RegExp("[\\?&]${RegExp.escape(key)}=([^&;]+)");
-      _substitutionQueryParams[key] = pattern;
-    } on FormatException catch (e) {
-      Log.d("$TAG: addSubstitutionQueryParam $key: ${e.message}");
-    }
+    final pattern = _queryParamPattern(key);
+    if (pattern != null) _substitutionQueryParams[key] = pattern;
   }
 
   /// Removes a query parameter key previously registered for substitution.
@@ -1711,118 +1729,136 @@ class ApproovService {
     }
   }
 
-  /// Substitutes the given query parameter in the Uri. If no substitution is made then the
-  /// original Uri is returned, otherwise a new one is constructed with the revised query
-  /// parameter value. Since this modifies the Uri itself this must be done before making the
-  /// request. If it is not currently possible to fetch secure strings token due to
-  /// networking issues then ApproovNetworkException is thrown and a user initiated retry of the
-  /// operation should be allowed. ApproovRejectionException may be thrown if the attestation
-  /// fails and secure strings cannot be obtained. Other ApproovExecptions represent a more
-  /// permanent error condition.
+  /// Substitutes the given query parameter in the Uri. Every occurrence of the parameter in the query
+  /// has its value looked up as a secure string key. A value that is a secure string key is replaced by
+  /// the secure string, a value that is not one (UNKNOWN_KEY) is left as it is, and for any other fetch
+  /// status the status name, such as "REJECTED", is written in its place. The rest of the query keeps
+  /// its encoding. If no substitution is made then the original Uri is returned, otherwise a new one is
+  /// constructed. Since this modifies the Uri itself this must be done before making the request.
   ///
   /// @param uri is the Uri being analyzed for substitution
   /// @param queryParameter is the parameter to be potentially substituted
   /// @return Uri passed in, or modified with a new Uri if required
-  /// @throws ApproovException if it is not possible to obtain secure strings for substitution
+  /// @throws ApproovException if there was a problem
   static Future<Uri> substituteQueryParam(
       Uri uri, String queryParameter) async {
     await _requireInitialized();
     if (!_isApproovActive) {
-      // Bypass mode (empty initial config): there is no active Approov SDK
-      // instance to fetch secure strings from. Unlike the "reject" guards
-      // elsewhere in this file, this is a pass-through no-op that returns
-      // the Uri unchanged rather than throwing - this matches what the core
-      // request pipeline (_prepareRequestForApproov) already does when it
-      // uses this same substitution logic internally: in bypass mode it
-      // never reaches this method at all and sends the original URI as-is,
-      // so a direct call here gets the same effective outcome instead of a
-      // throw where the pipeline would have silently skipped.
+      // bypass mode: the Uri is returned unchanged, as the request pipeline does in bypass mode
       Log.d("$TAG: substituteQueryParam skipped in bypass mode");
       return uri;
     }
-    String? queryValue = uri.queryParameters[queryParameter];
-    if (queryValue != null) {
-      // check if the URL matches one of the exclusion regexs and just return the provided Uri if so
-      String url = uri.toString();
-      if (_isExcludedUrl(url)) return uri;
 
-      // setup a Completer for the transaction ID we are going to use
-      Completer<dynamic> completer = new Completer<dynamic>();
-      String transactionID = ApproovService.transactionID.toString();
-      ApproovService.transactionID++;
-      _platformTransactions[transactionID] = completer;
+    // check if the URL matches one of the exclusion regexs and just return the provided Uri if so
+    if (_isExcludedUrl(uri.toString())) return uri;
+    final pattern = _queryParamPattern(queryParameter);
+    if (pattern == null) return uri;
+    return await _substituteQueryOccurrences(
+        uri, queryParameter, pattern, _serviceMutator,
+        isRequestPath: false);
+  }
 
-      // we have found an occurrence of the query parameter to be replaced so we look up the existing
-      // value as a key for a secure string
-      final Map<String, dynamic> arguments = <String, dynamic>{
-        "transactionID": transactionID,
-        "key": queryValue,
-        "newDef": null,
-        "performCallBack": _isRootIsolate ? "YES" : "NO",
-      };
+  /// Creates the pattern that finds a query parameter, whose group 1 is its value. The key is matched as
+  /// a literal string, so that a key such as "a.b" never matches another parameter.
+  ///
+  /// @param key is the query parameter key
+  /// @return the pattern, or null if one cannot be created
+  static RegExp? _queryParamPattern(String key) {
+    try {
+      return RegExp("[\\?&]${RegExp.escape(key)}=([^&;]+)");
+    } on FormatException catch (e) {
+      Log.e("$TAG: query parameter pattern for $key: ${e.message}");
+      return null;
+    }
+  }
 
-      // initiate the secure string fetch in the platform layer
+  /// Substitutes every occurrence of a query parameter in the query of a Uri, looking up each value as
+  /// its own secure string key. The substitution works on the query as it is encoded, so the rest of
+  /// the query keeps its encoding.
+  ///
+  /// @param uri is the Uri to substitute
+  /// @param queryKey is the query parameter key
+  /// @param pattern is the query parameter pattern, whose group 1 is its value
+  /// @param mutator is the service mutator to consult
+  /// @param isRequestPath is true if the substitution is made while a request is processed
+  /// @param requestMutations records the parameters given a secure string, or null if not required
+  /// @param appUri is the URL the app wrote, recorded with the mutations, or null to use uri
+  /// @return the Uri passed in, or a new one with the substitutions
+  /// @throws ApproovException if the mutator aborts the request or there was a problem
+  static Future<Uri> _substituteQueryOccurrences(Uri uri, String queryKey,
+      RegExp pattern, ApproovServiceMutator mutator,
+      {required bool isRequestPath,
+      ApproovRequestMutations? requestMutations,
+      Uri? appUri}) async {
+    if (!uri.hasQuery) return uri;
+
+    // the search runs over the encoded query with a leading '?', so that the first parameter matches
+    var query = "?${uri.query}";
+    var from = 0;
+    var changed = false;
+    var substituted = false;
+    while (true) {
+      final match = pattern.allMatches(query, from).firstOrNull;
+      if (match == null) break;
+
+      // the value follows the separator, the key and the '='
+      final valueStart = match.start + 2 + queryKey.length;
+      final valueEnd = match.end;
+      final encodedValue = match.group(1)!;
+      String key;
       try {
-        await _invokeFgMethod('fetchSecureString', arguments);
-      } catch (err) {
-        throw ApproovException('$err');
+        key = Uri.decodeQueryComponent(encodedValue);
+      } catch (_) {
+        key = encodedValue;
       }
 
-      // if we are running in a background isolate then we cannot receive callbacks
-      // so we must wait on the result, but we do this in the background channel which
-      // uses a background thread so that we don't block the main thread
-      if (!_isRootIsolate) {
-        final Map<String, dynamic> waitArgs = <String, dynamic>{
-          "transactionID": transactionID,
-        };
-        final results = await _invokeBgMethod('waitForFetchValue', waitArgs);
-        completer.complete(results);
-        _platformTransactions.remove(transactionID);
-      }
-
-      // wait for the secure string fetch to complete
-      ApproovTokenFetchResult fetchResult;
-      try {
-        Map fetchResultMap = await completer.future;
-        fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
-          fetchResultMap,
-          requestURL: url,
-          useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
-        );
-        String isolate = _isRootIsolate ? "root" : "background";
-        Log.d(
-            "$TAG: $isolate substituting query parameter $queryParameter: ${fetchResult.tokenFetchStatus.name}");
-      } catch (err) {
-        throw ApproovException('$err');
-      }
-
+      // look up the value as a secure string key
+      final fetchResult = await _fetchSecureStringForRequest(key);
+      String isolate = _isRootIsolate ? "root" : "background";
+      Log.d("$TAG: $isolate substituting query parameter $queryKey: "
+          "${fetchResult.tokenFetchStatus.name}");
       final shouldSubstitute = await _invokeMutator(
           "handleInterceptorQueryParamSubstitutionResult",
           (mutator) => mutator.handleInterceptorQueryParamSubstitutionResult(
-              fetchResult, queryParameter));
+              fetchResult, queryKey),
+          mutator: mutator,
+          isRequestPath: isRequestPath);
       final secureString = fetchResult.secureString;
-      if (shouldSubstitute &&
-          fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS &&
-          secureString != null &&
-          secureString.isNotEmpty) {
-        // perform a query substitution
-        Map<String, String> updatedParams =
-            Map<String, String>.from(uri.queryParameters);
-        updatedParams[queryParameter] = secureString;
-        return uri.replace(queryParameters: updatedParams);
-      } else if (shouldSubstitute && secureString != null) {
-        // An empty secure string would rewrite the parameter to `key=`, losing the
-        // placeholder the backend needs to see. Leave it
-        // untouched. Warning rather than debug, for
-        // the reason given at the header substitution site.
-        Log.w("$TAG: query substitution for $queryParameter skipped, the secure "
-            "string is empty - the placeholder is left in place");
+      final failureStatus = _failureStatusValue(fetchResult);
+      String? replacement;
+      if (shouldSubstitute && (secureString != null) && secureString.isNotEmpty) {
+        replacement = Uri.encodeQueryComponent(secureString);
+        substituted = true;
+      } else if (shouldSubstitute && (secureString != null)) {
+        // an empty secure string is not a value, so the placeholder is kept
+        Log.w("$TAG: Secure string not substituted in query parameter $queryKey: "
+            "empty secure string, placeholder left");
+      } else if (failureStatus != null) {
+        Log.d("$TAG: Secure string not substituted in query parameter $queryKey: "
+            "secure string fetch status $failureStatus, status sent in its place");
+        replacement = failureStatus;
       } else {
-        _logSubstitutionSkipped(
-            'query substitution for $queryParameter', fetchResult);
+        Log.d("$TAG: Secure string not substituted in query parameter $queryKey: "
+            "${fetchResult.tokenFetchStatus.name}, placeholder left");
+      }
+
+      // replace this occurrence and continue after it
+      if (replacement != null) {
+        query = query.substring(0, valueStart) +
+            replacement +
+            query.substring(valueEnd);
+        from = valueStart + replacement.length;
+        changed = true;
+      } else {
+        from = valueEnd;
       }
     }
-    return uri;
+    if (!changed) return uri;
+    if (substituted && (requestMutations != null)) {
+      requestMutations.addSubstitutionQueryParamKey(
+          queryKey, (appUri ?? uri).toString());
+    }
+    return uri.replace(query: query.substring(1));
   }
 
   /// Prepares request mutation and pinning decisions before opening a request.
@@ -1871,27 +1907,8 @@ class ApproovService {
     final requestMutations = ApproovRequestMutations();
     var effectiveUri = uri;
     if (shouldProcessApproov && _substitutionQueryParams.isNotEmpty) {
-      // Query substitution has to happen before the request is opened, because
-      // dart:io fixes the URI at openUrl() time - so it runs ahead of the token
-      // fetch that would otherwise classify the URL. Classify it here instead:
-      // a URL the SDK does not protect must not have a secure string resolved
-      // into it, or
-      // the secret travels to a host Approov neither tokenizes nor pins. The
-      // fetch result is discarded; the SDK caches the token, so the later fetch
-      // in _updateRequest is served from that cache.
-      bool? isProtected; // classified lazily, and only once per request
-      for (final entry in _substitutionQueryParams.entries) {
-        final queryKey = entry.key;
-        if (!effectiveUri.queryParameters.containsKey(queryKey)) continue;
-        isProtected ??= await _isUrlApproovProtected(effectiveUri.toString());
-        if (!isProtected) break;
-        final originalUri = effectiveUri;
-        effectiveUri = await substituteQueryParam(effectiveUri, queryKey);
-        if (effectiveUri.toString() != originalUri.toString()) {
-          requestMutations.addSubstitutionQueryParamKey(
-              queryKey, originalUri.toString());
-        }
-      }
+      effectiveUri = await _substituteQueryParamsBeforeOpen(
+          uri, serviceMutator, requestMutations);
     }
 
     return _ApproovRequestPreparation(
@@ -1904,31 +1921,56 @@ class ApproovService {
     );
   }
 
-  /// Reports whether the Approov SDK has positively confirmed that it protects
-  /// [url], so pre-open query substitution can be suppressed otherwise.
+  /// Substitutes the query parameters registered with addSubstitutionQueryParam in the URL of a request
+  /// before it is opened, as dart:io fixes the URL when the request is opened. The URL the app wrote is
+  /// classified with a token fetch first, as a secure string is only substituted for a token-protected
+  /// (SUCCESS) or secrets-only (UNPROTECTED_URL) API over https. The SDK caches the token, so the later
+  /// fetch for the request is served from that cache.
   ///
-  /// Only `SUCCESS` counts as confirmation. `UNPROTECTED_URL` and `UNKNOWN_URL`
-  /// are the statuses this exists to catch, and every other outcome - a network
-  /// failure, a rejection, an internal error, a thrown exception - is
-  /// inconclusive about whether the host is protected, so it is treated as "do
-  /// not substitute". That is fail-closed by design: a secure string must never
-  /// be resolved into a request bound for a host that may not be protected.
-  ///
-  /// Only the classification is used here. The request itself still proceeds and
-  /// is judged by the mutator in [_updateRequest], which fetches the token again
-  /// and gets it from the SDK's cache.
-  static Future<bool> _isUrlApproovProtected(String url) async {
-    try {
-      final status = (await _fetchApproovToken(url)).tokenFetchStatus;
-      if (status == ApproovTokenFetchStatus.SUCCESS) return true;
-      Log.d("$TAG: query substitution skipped, the URL is not confirmed "
-          "protected: ${status.name}");
-      return false;
-    } catch (err) {
-      Log.e(
-          "$TAG: query substitution skipped, could not classify the URL: $err");
-      return false;
+  /// @param uri is the URL the app wrote
+  /// @param mutator is the service mutator that governs the request
+  /// @param requestMutations records the parameters given a secure string
+  /// @return the URL to open
+  /// @throws ApproovException if the mutator aborts the request or there was a problem
+  static Future<Uri> _substituteQueryParamsBeforeOpen(Uri uri,
+      ApproovServiceMutator mutator, ApproovRequestMutations requestMutations) async {
+    // find the substitution query parameters the query carries
+    if (!uri.hasQuery) return uri;
+    final query = "?${uri.query}";
+    final present = <String, RegExp>{};
+    for (final entry in _substitutionQueryParams.entries) {
+      if (entry.value.hasMatch(query)) present[entry.key] = entry.value;
     }
+    if (present.isEmpty) return uri;
+
+    // classify the URL, leaving every placeholder if it may not receive secure strings
+    String? reason;
+    if (uri.scheme != "https") {
+      reason = "request is not https";
+    } else {
+      try {
+        final status = (await _fetchApproovToken(uri.toString())).tokenFetchStatus;
+        reason = _undeliveredReason(uri, status);
+      } catch (err) {
+        reason = "token fetch failed: $err";
+      }
+    }
+    if (reason != null) {
+      for (final queryKey in present.keys) {
+        _logPlaceholderLeft(uri, "Secure string not substituted in query parameter $queryKey: "
+            "$reason, placeholder left");
+      }
+      return uri;
+    }
+
+    // substitute every occurrence of each parameter
+    var effectiveUri = uri;
+    for (final entry in present.entries) {
+      effectiveUri = await _substituteQueryOccurrences(
+          effectiveUri, entry.key, entry.value, mutator,
+          isRequestPath: true, requestMutations: requestMutations, appUri: uri);
+    }
+    return effectiveUri;
   }
 
   /// Test-only accessor for [_prepareRequestForApproov].
@@ -2030,13 +2072,16 @@ class ApproovService {
             mutator.handleInterceptorFetchTokenResult(fetchResult, requestUrl),
         mutator: serviceMutator,
         isRequestPath: true);
-    if (!tokenProtected && !failure) {
-      // a host not added to Approov, or a secrets-only API, has no Approov headers added
+    if (status == ApproovTokenFetchStatus.UNKNOWN_URL) {
+      // a host not added to Approov has nothing added or substituted, whatever the mutator decided
+      _logUndeliveredHeaders(request, requestUri, status);
       return;
     }
     if (failure && !proceedWithHeaders) {
-      // the mutator decided to send the request untouched on a failure status
+      // the mutator decided to send the request untouched on a failure status, so it also carries no
+      // secure strings
       Log.d("$TAG: Approov token fetch for $host: ${status.name}, proceeding with no Approov header");
+      _logUndeliveredHeaders(request, requestUri, status);
       return;
     }
     if (failure) {
@@ -2046,8 +2091,9 @@ class ApproovService {
               : "proceeding with an empty token header"));
     }
 
-    // add the token and trace headers on any request the mutator lets proceed with them
-    if (proceedWithHeaders) {
+    // add the token and trace headers on any request the mutator lets proceed with them, but none on a
+    // secrets-only request
+    if (proceedWithHeaders && !secretsOnly) {
       _applyTokenFetchResultHeaders(
         (name, value) =>
             request.headers.set(name, value, preserveHeaderCase: true),
@@ -2056,67 +2102,26 @@ class ApproovService {
       );
     }
 
-    // we now deal with any header substitutions, which may require further fetches but these
-    // should be using cached results
-    for (MapEntry entry
-        in (tokenProtected ? _substitutionHeaders : const <String, String>{})
-            .entries) {
-      String header = entry.key;
-      String prefix = entry.value;
-      String? value = request.headers.value(header);
-      if ((value != null) &&
-          value.startsWith(prefix) &&
-          (value.length > prefix.length)) {
-        // setup a Completer for the transaction ID we are going to use
-        Completer<dynamic> completer = new Completer<dynamic>();
-        String transactionID = ApproovService.transactionID.toString();
-        ApproovService.transactionID++;
-        _platformTransactions[transactionID] = completer;
-
-        // setup the arguments to perform a request to get the secure string for the header value
-        final Map<String, dynamic> arguments = <String, dynamic>{
-          "transactionID": transactionID,
-          "key": value.substring(prefix.length),
-          "newDef": null,
-          "performCallBack": _isRootIsolate ? "YES" : "NO",
-        };
-
-        // initiate the secure string fetch in the platform layer
-        try {
-          await _invokeFgMethod('fetchSecureString', arguments);
-        } catch (err) {
-          throw ApproovException('$err');
+    // we now deal with any header substitutions, which may require further fetches but these should be
+    // using cached results. A secure string is only substituted on a token-protected or secrets-only API
+    // over https. A failed fetch puts its status in place of the placeholder, as evidence for the backend.
+    final String? undelivered = _undeliveredReason(request.uri, status);
+    if (undelivered != null) {
+      _logUndeliveredHeaders(request, request.uri, status);
+    } else {
+      for (final entry in _substitutionHeaders.entries) {
+        final String header = entry.key;
+        final String prefix = entry.value;
+        final String? value = request.headers.value(header);
+        if ((value == null) ||
+            !value.startsWith(prefix) ||
+            (value.length <= prefix.length)) {
+          continue;
         }
-
-        // if we are running in a background isolate then we cannot receive callbacks
-        // so we must wait on the result, but we do this in the background channel which
-        // uses a background thread so that we don't block the main thread
-        if (!_isRootIsolate) {
-          final Map<String, dynamic> waitArgs = <String, dynamic>{
-            "transactionID": transactionID,
-          };
-          final results = await _invokeBgMethod('waitForFetchValue', waitArgs);
-          completer.complete(results);
-          _platformTransactions.remove(transactionID);
-        }
-
-        // wait for the secure string fetch to complete
-        ApproovTokenFetchResult secureStringFetchResult;
-        try {
-          Map fetchResultMap = await completer.future;
-          secureStringFetchResult =
-              ApproovTokenFetchResult.fromTokenFetchResultMap(
-            fetchResultMap,
-            requestURL: requestUrl,
-            useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
-          );
-          String isolate = _isRootIsolate ? "root" : "background";
-          Log.d(
-              "$TAG: $isolate updateRequest substituting header $header: ${secureStringFetchResult.tokenFetchStatus.name}");
-        } catch (err) {
-          throw ApproovException('$err');
-        }
-
+        final secureStringFetchResult =
+            await _fetchSecureStringForRequest(value.substring(prefix.length));
+        Log.d(
+            "$TAG: $isolate updateRequest substituting header $header: ${secureStringFetchResult.tokenFetchStatus.name}");
         final shouldSubstitute = await _invokeMutator(
             "handleInterceptorHeaderSubstitutionResult",
             (mutator) => mutator.handleInterceptorHeaderSubstitutionResult(
@@ -2124,27 +2129,25 @@ class ApproovService {
             mutator: serviceMutator,
             isRequestPath: true);
         final secureString = secureStringFetchResult.secureString;
-        if (shouldSubstitute &&
-            secureStringFetchResult.tokenFetchStatus ==
-                ApproovTokenFetchStatus.SUCCESS &&
-            secureString != null &&
-            secureString.isNotEmpty) {
+        final failureStatus = _failureStatusValue(secureStringFetchResult);
+        if (shouldSubstitute && (secureString != null) && secureString.isNotEmpty) {
           // substitute the header value
-          final substitutedValue = prefix + secureString;
           request.headers
-              .set(header, substitutedValue, preserveHeaderCase: true);
+              .set(header, prefix + secureString, preserveHeaderCase: true);
           requestMutations.addSubstitutionHeaderKey(header);
-        } else if (shouldSubstitute && secureString != null) {
-          // An empty secure string is not a value: overwriting here would leave an
-          // empty or prefix-only header, which must not happen. The placeholder stays in place, matching
-          // approov-service-retrofit. Logged at warning, not debug: the default
-          // logging level is WARNING, so a debug line is invisible in the field and
-          // the placeholder would travel with no signal at all.
-          Log.w("$TAG: header substitution for $header skipped, the secure "
-              "string is empty - the placeholder is left in place");
+        } else if (shouldSubstitute && (secureString != null)) {
+          // an empty secure string is not a value, so the placeholder is kept
+          Log.w("$TAG: Secure string not substituted in header $header: empty secure string, "
+              "placeholder left");
+        } else if (failureStatus != null) {
+          // the failure status replaces the placeholder, after any required prefix
+          Log.d("$TAG: Secure string not substituted in header $header: secure string fetch status "
+              "$failureStatus, status sent in its place");
+          request.headers
+              .set(header, prefix + failureStatus, preserveHeaderCase: true);
         } else {
-          _logSubstitutionSkipped(
-              'header substitution for $header', secureStringFetchResult);
+          Log.d("$TAG: Secure string not substituted in header $header: "
+              "${secureStringFetchResult.tokenFetchStatus.name}, placeholder left");
         }
       }
     }
@@ -2171,6 +2174,75 @@ class ApproovService {
             mutator.handleInterceptorProcessedRequest(request, requestMutations),
         mutator: serviceMutator,
         isRequestPath: true);
+  }
+
+  /// Logs by name each substitution header a request carries that is left unchanged because the request
+  /// may not receive secure strings. A value is never logged.
+  ///
+  /// @param request is the request carrying any placeholders
+  /// @param uri is the request URL
+  /// @param status is the token fetch status
+  static void _logUndeliveredHeaders(
+      HttpClientRequest request, Uri uri, ApproovTokenFetchStatus status) {
+    final reason = _undeliveredReason(uri, status);
+    if (reason == null) return;
+    for (final entry in _substitutionHeaders.entries) {
+      final value = request.headers.value(entry.key);
+      if ((value != null) &&
+          value.startsWith(entry.value) &&
+          (value.length > entry.value.length)) {
+        _logPlaceholderLeft(uri, "Secure string not substituted in header ${entry.key}: $reason, "
+            "placeholder left");
+      }
+    }
+  }
+
+  /// Fetches a secure string for the substitution of a header or query parameter of a request.
+  ///
+  /// @param key is the secure string key
+  /// @return the fetch result
+  /// @throws ApproovException if there was a problem
+  static Future<ApproovTokenFetchResult> _fetchSecureStringForRequest(
+      String key) async {
+    // setup a Completer for the transaction ID we are going to use
+    Completer<dynamic> completer = new Completer<dynamic>();
+    String transactionID = ApproovService.transactionID.toString();
+    ApproovService.transactionID++;
+    _platformTransactions[transactionID] = completer;
+
+    // setup the arguments to perform a request to get the secure string
+    final Map<String, dynamic> arguments = <String, dynamic>{
+      "transactionID": transactionID,
+      "key": key,
+      "newDef": null,
+      "performCallBack": _isRootIsolate ? "YES" : "NO",
+    };
+    try {
+      // initiate the secure string fetch in the platform layer
+      await _invokeFgMethod('fetchSecureString', arguments);
+
+      // if we are running in a background isolate then we cannot receive callbacks so we must wait on
+      // the result, but we do this in the background channel which uses a background thread so that we
+      // don't block the main thread
+      if (!_isRootIsolate) {
+        final Map<String, dynamic> waitArgs = <String, dynamic>{
+          "transactionID": transactionID,
+        };
+        final results = await _invokeBgMethod('waitForFetchValue', waitArgs);
+        completer.complete(results);
+        _platformTransactions.remove(transactionID);
+      }
+
+      // wait for the secure string fetch to complete
+      Map fetchResultMap = await completer.future;
+      return ApproovTokenFetchResult.fromTokenFetchResultMap(
+        fetchResultMap,
+        useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
+      );
+    } catch (err) {
+      _platformTransactions.remove(transactionID);
+      throw ApproovException('$err', error: err);
+    }
   }
 
   static Future<void> _applyMessageSigning(
