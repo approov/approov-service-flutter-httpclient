@@ -171,6 +171,70 @@ void main() {
     });
   });
 
+  group('install signature DER decoding', () {
+    // r and s values whose first byte has the high bit clear or set
+    final low = List<int>.generate(32, (i) => i + 1);
+    final lowS = List<int>.generate(32, (i) => i + 0x21);
+    final high = List<int>.generate(32, (i) => 0x80 + i);
+    final highS = List<int>.generate(32, (i) => 0xc0 + i);
+
+    // gets the install signature that the service layer produces from the given DER encoding
+    Future<String> decode(List<int> der) async {
+      nativeMethods = (MethodCall call) async =>
+          (call.method == 'getInstallMessageSignature')
+              ? base64Encode(der)
+              : null;
+      await ApproovService.initialize('test-config');
+      return ApproovService.getInstallMessageSignature('message');
+    }
+
+    final canonical = <String, List<List<int>>>{
+      'r and s of 32 bytes': [
+        [0x30, 0x44, 0x02, 0x20, ...low, 0x02, 0x20, ...lowS],
+        [...low, ...lowS]
+      ],
+      'r and s of 33 bytes with a leading zero': [
+        [0x30, 0x46, 0x02, 0x21, 0x00, ...high, 0x02, 0x21, 0x00, ...highS],
+        [...high, ...highS]
+      ],
+      'a short r': [
+        [0x30, 0x43, 0x02, 0x1f, ...low.sublist(1), 0x02, 0x20, ...lowS],
+        [0x00, ...low.sublist(1), ...lowS]
+      ],
+    };
+    canonical.forEach((name, vector) {
+      test('accepts the canonical encoding of $name', () async {
+        expect(await decode(vector[0]), base64Encode(vector[1]));
+      });
+    });
+
+    final longFormLength = [0x30, 0x81, 0x44, 0x02, 0x20, ...low, 0x02, 0x20];
+    final nonMinimalLength = [0x30, 0x45, 0x02, 0x81, 0x20, ...low, 0x02, 0x20];
+    final trailingOutside = [0x30, 0x44, 0x02, 0x20, ...low, 0x02, 0x20];
+    final trailingInside = [0x30, 0x45, 0x02, 0x20, ...low, 0x02, 0x20];
+    final leadingZero = [0x30, 0x45, 0x02, 0x21, 0x00, ...low, 0x02, 0x20];
+    final negative = [0x30, 0x44, 0x02, 0x20, ...high, 0x02, 0x20];
+    final zeroLength = [0x30, 0x24, 0x02, 0x00, 0x02, 0x20];
+    final longer = [0x30, 0x47, 0x02, 0x22, 0x00, 0x01, ...high, 0x02, 0x21];
+    final largerValue = [0x30, 0x45, 0x02, 0x21, 0x01, ...low, 0x02, 0x20];
+    final malformed = <String, List<int>>{
+      'a long-form sequence length': [...longFormLength, ...lowS],
+      'a non-minimal integer length': [...nonMinimalLength, ...lowS],
+      'trailing bytes after the sequence': [...trailingOutside, ...lowS, 0x00],
+      'trailing bytes inside the sequence': [...trailingInside, ...lowS, 0x00],
+      'a non-minimal leading zero': [...leadingZero, ...lowS],
+      'a negative integer': [...negative, ...lowS],
+      'a zero-length integer': [...zeroLength, ...lowS],
+      'an integer of 34 bytes': [...longer, 0x00, ...highS],
+      'an integer value of 33 bytes': [...largerValue, ...lowS],
+    };
+    malformed.forEach((name, der) {
+      test('rejects $name', () async {
+        await expectLater(decode(der), throwsA(isA<ApproovException>()));
+      });
+    });
+  });
+
   group('signing time', () {
     test('created and expires are taken from the server adjusted time',
         () async {

@@ -2568,133 +2568,127 @@ class ApproovService {
     }
   }
 
+  /// Converts an ASN.1 DER encoded ECDSA P-256 signature, as the SDK returns the install message
+  /// signature, to the raw 64 byte r||s form that ecdsa-p256-sha256 requires. Only the canonical DER
+  /// encoding is accepted: the parsed r and s are encoded again and must give the same bytes.
+  ///
+  /// @param der is the DER encoded signature
+  /// @return the raw r||s signature
+  /// @throws StateError if der is not a canonical DER ECDSA P-256 signature
   static Uint8List _decodeDerEcdsaSignature(Uint8List der) {
-    int offset = 0;
-    if (der.isEmpty) {
-      throw StateError('Invalid DER signature: buffer is empty');
+    var offset = 0;
+
+    // reads a length, in the short form or the long form of up to 2 bytes
+    int readLength() {
+      if (offset >= der.length) {
+        throw StateError('Invalid DER signature: truncated length');
+      }
+      final first = der[offset++];
+      if (first < 0x80) return first;
+      final count = first & 0x7f;
+      if ((count == 0) || (count > 2) || (offset + count > der.length)) {
+        throw StateError('Invalid DER signature: unsupported length encoding');
+      }
+      var length = 0;
+      for (var i = 0; i < count; i++) {
+        length = (length << 8) | der[offset++];
+      }
+      return length;
     }
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at sequence');
+
+    // reads a positive integer of at most 33 bytes
+    Uint8List readInteger(String name) {
+      if ((offset >= der.length) || (der[offset] != 0x02)) {
+        throw StateError('Invalid DER signature: expected an integer for $name');
+      }
+      offset++;
+      final length = readLength();
+      if (length == 0) {
+        throw StateError('Invalid DER signature: $name is empty');
+      }
+      if (length > 33) {
+        throw StateError('Invalid DER signature: $name is longer than 33 bytes');
+      }
+      if (offset + length > der.length) {
+        throw StateError('Invalid DER signature: $name exceeds the signature');
+      }
+      final value = Uint8List.sublistView(der, offset, offset + length);
+      offset += length;
+      if ((value[0] & 0x80) != 0) {
+        throw StateError('Invalid DER signature: $name is negative');
+      }
+      return value;
     }
-    if (der[offset] != 0x30) {
+
+    // read the sequence of r and s, which must fill the signature exactly
+    if (der.isEmpty || (der[0] != 0x30)) {
       throw StateError('Invalid DER signature: missing sequence');
     }
-    offset++;
-
-    if (offset >= der.length) {
+    offset = 1;
+    final sequenceLength = readLength();
+    if (sequenceLength != (der.length - offset)) {
       throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer after sequence tag');
+          'Invalid DER signature: sequence length does not match the signature');
     }
-    int sequenceLength = _readDerLength(der, offset);
-    int seqLenBytes = _encodedLengthByteCount(der, offset);
-    if (offset + seqLenBytes > der.length) {
-      throw StateError(
-          'Invalid DER signature: sequence length encoding exceeds buffer');
-    }
-    offset += seqLenBytes;
-    if (sequenceLength != der.length - offset) {
-      throw StateError('Invalid DER signature: incorrect sequence length');
+    final r = readInteger('r');
+    final s = readInteger('s');
+    if (offset != der.length) {
+      throw StateError('Invalid DER signature: trailing bytes');
     }
 
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at r integer tag');
+    // only the canonical encoding of the raw signature is accepted
+    final raw = Uint8List(64);
+    _toFixedLength(r, raw, 0);
+    _toFixedLength(s, raw, 32);
+    if (!listEquals(_encodeDerEcdsaSignature(raw), der)) {
+      throw StateError('Invalid DER signature: not the canonical encoding');
     }
-    if (der[offset] != 0x02) {
-      throw StateError('Invalid DER signature: expected integer for r');
-    }
-    offset++;
-
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at r length');
-    }
-    int rLength = _readDerLength(der, offset);
-    int rLenBytes = _encodedLengthByteCount(der, offset);
-    if (offset + rLenBytes > der.length) {
-      throw StateError(
-          'Invalid DER signature: r length encoding exceeds buffer');
-    }
-    offset += rLenBytes;
-    if (offset + rLength > der.length) {
-      throw StateError('r length exceeds buffer');
-    }
-    final rBytes = Uint8List.sublistView(der, offset, offset + rLength);
-    offset += rLength;
-
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at s integer tag');
-    }
-    if (der[offset] != 0x02) {
-      throw StateError('Invalid DER signature: expected integer for s');
-    }
-    offset++;
-
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at s length');
-    }
-    int sLength = _readDerLength(der, offset);
-    int sLenBytes = _encodedLengthByteCount(der, offset);
-    if (offset + sLenBytes > der.length) {
-      throw StateError(
-          'Invalid DER signature: s length encoding exceeds buffer');
-    }
-    offset += sLenBytes;
-    if (offset + sLength > der.length) {
-      throw StateError('s length exceeds buffer');
-    }
-    final sBytes = Uint8List.sublistView(der, offset, offset + sLength);
-
-    final rFixed = _toFixedLength(rBytes);
-    final sFixed = _toFixedLength(sBytes);
-    return Uint8List.fromList([...rFixed, ...sFixed]);
+    return raw;
   }
 
-  static int _readDerLength(Uint8List data, int offset) {
-    if (offset >= data.length) {
-      throw StateError('Truncated DER length: offset exceeds buffer');
+  /// Encodes a raw r||s ECDSA P-256 signature in canonical ASN.1 DER, with the minimal encoding of each
+  /// integer.
+  ///
+  /// @param raw is the raw 64 byte r||s signature
+  /// @return the DER encoded signature
+  static Uint8List _encodeDerEcdsaSignature(Uint8List raw) {
+    // encodes a 32 byte unsigned value as a minimal positive integer
+    List<int> encodeInteger(Uint8List value) {
+      var start = 0;
+      while ((start < (value.length - 1)) && (value[start] == 0)) {
+        start++;
+      }
+      final bytes = Uint8List.sublistView(value, start);
+      final padding = ((bytes[0] & 0x80) != 0) ? const [0x00] : const <int>[];
+      return [0x02, padding.length + bytes.length, ...padding, ...bytes];
     }
-    int lengthByte = data[offset];
-    if (lengthByte < 0x80) {
-      return lengthByte;
-    }
-    final numBytes = lengthByte & 0x7F;
-    if (numBytes == 0 || numBytes > 2) {
-      throw StateError('Unsupported DER length encoding');
-    }
-    if (offset + 1 + numBytes > data.length) {
-      throw StateError('Truncated DER length: not enough bytes for length');
-    }
-    int value = 0;
-    for (int i = 0; i < numBytes; i++) {
-      value = (value << 8) | data[offset + 1 + i];
-    }
-    return value;
+
+    final body = [
+      ...encodeInteger(Uint8List.sublistView(raw, 0, 32)),
+      ...encodeInteger(Uint8List.sublistView(raw, 32, 64)),
+    ];
+    return Uint8List.fromList([0x30, body.length, ...body]);
   }
 
-  static int _encodedLengthByteCount(Uint8List data, int offset) {
-    final lengthByte = data[offset];
-    if (lengthByte < 0x80) return 1;
-    return 1 + (lengthByte & 0x7F);
-  }
-
-  static Uint8List _toFixedLength(Uint8List value) {
+  /// Copies an unsigned integer into 32 bytes of the raw signature, right aligned.
+  ///
+  /// @param value is the integer bytes, which may have a leading zero
+  /// @param raw is the raw signature to copy into
+  /// @param start is the offset of the 32 bytes in the raw signature
+  /// @throws StateError if the integer value is longer than 32 bytes
+  static void _toFixedLength(Uint8List value, Uint8List raw, int start) {
     const targetLength = 32;
-    int offset = 0;
-    while (offset < value.length && value[offset] == 0x00) {
+    var offset = 0;
+    while ((offset < value.length) && (value[offset] == 0x00)) {
       offset++;
     }
     final stripped = Uint8List.sublistView(value, offset);
     if (stripped.length > targetLength) {
-      throw StateError('DER integer longer than $targetLength bytes');
+      throw StateError(
+          'Invalid DER signature: integer longer than $targetLength bytes');
     }
-    if (stripped.length == targetLength) return stripped;
-    final result = Uint8List(targetLength);
-    result.setRange(targetLength - stripped.length, targetLength, stripped);
-    return result;
+    raw.setRange(start + targetLength - stripped.length, start + targetLength,
+        stripped);
   }
 
   /// Gets the key of the certificate cache for a host and port, as the probe connects to that port.
