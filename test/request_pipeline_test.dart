@@ -734,6 +734,24 @@ void main() {
       expect(probes(), 1);
     });
 
+    test('the pinning setup fetch uses the URL the app wrote, not the secret',
+        () async {
+      await ApproovService.initialize('config');
+      ApproovService.addSubstitutionQueryParam('key');
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+
+      expect(await harness.send('https://api.example.com/path?key=placeholder'),
+          200);
+
+      expect(harness.requests.single.uri.query, 'key=real-secret');
+      expect(probes(), 1);
+      expect(harness.fetchedURLs, isNotEmpty);
+      expect(harness.fetchedURLs, everyElement(isNot(contains('real-secret'))));
+    });
+
     test('the probe connects to the origin and its port is in the cache key',
         () async {
       await ApproovService.initialize('config');

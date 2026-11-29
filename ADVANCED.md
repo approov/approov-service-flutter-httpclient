@@ -348,7 +348,7 @@ During development, `ApproovService.precheck()` tells you if the app passes atte
 
 `dart:io` does not let the package do all that the OkHttp package does:
 
-* `dart:io` sets the URL of a request when your app opens the request. So the package substitutes query parameters when your app opens the request, before the token fetch for the request.
+* `dart:io` sets the URL of a request when your app opens the request. So the package substitutes query parameters when your app opens the request, before the token fetch for the request. The token fetch for the request can then give a status other than `SUCCESS` or `UNPROTECTED_URL`. If the request goes ahead with that status, the URL still holds the secure string. This occurs only if the status changes between two fetches a short time apart. To stop such a request, install a service mutator whose `handleInterceptorFetchTokenResult` throws for these statuses when the URL holds a substitution query parameter.
 * The pin check reads the certificates from a separate native connection, not from the connection of the request.
 * When `dart:io` sends a request again for HTTP authentication (the `authenticate` callback), the request carries the same token and signature.
 * The token binding lock works within one isolate. Requests from different isolates that carry different binding values can receive a token bound to the wrong value.

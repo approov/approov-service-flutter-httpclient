@@ -4138,8 +4138,10 @@ class ApproovHttpClient implements HttpClient {
   /// @return the request
   Future<_ApproovHttpClientRequest> _openPrepared(
       String method, _ApproovRequestPreparation preparation) async {
+    // the delegate is set up for the URL the app wrote, so that its token fetch never carries a secure
+    // string substituted into the query; only the query differs, so the delegate is the same
     var delegateClient = await _getDelegateHttpClient(
-      preparation.uri,
+      preparation.appUri,
       shouldApplyPinning: preparation.shouldApplyPinning,
     );
     if (delegateClient == null) delegateClient = _noConnectionClient;
