@@ -410,13 +410,15 @@ class ApproovSigningContext {
         case '@scheme':
           return uri.scheme;
         case '@target-uri':
-          return uri.toString();
+          // the fragment is never sent, while Uri already leaves out an explicit default port
+          return uri.removeFragment().toString();
         case '@request-target':
           return _requestTarget();
         case '@path':
           return uri.path.isEmpty ? '/' : uri.path;
         case '@query':
-          return uri.hasQuery ? uri.query : '';
+          // the query includes its leading question mark, which is all there is for no query
+          return uri.hasQuery ? '?${uri.query}' : '?';
         case '@query-param':
           final paramValue = component.parameters.asMap()['name'];
           if (paramValue == null) {
@@ -457,14 +459,16 @@ class ApproovSigningContext {
     return headerValue;
   }
 
-  /// Returns the authority component normalized per HTTP request rules.
+  /// Returns the authority component normalized per HTTP request rules, with an IPv6 address in
+  /// brackets and the port only if it is not the default port of the scheme.
   String _authority() {
-    if ((uri.scheme == 'http' && uri.port == 80) ||
-        (uri.scheme == 'https' && uri.port == 443) ||
+    final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+    if (((uri.scheme == 'http') && (uri.port == 80)) ||
+        ((uri.scheme == 'https') && (uri.port == 443)) ||
         (uri.port == 0)) {
-      return uri.host;
+      return host;
     }
-    return '${uri.host}:${uri.port}';
+    return '$host:${uri.port}';
   }
 
   /// Builds the request-target pseudo-component used by HTTP signatures.
@@ -535,16 +539,16 @@ class ApproovMessageSigning {
     return this;
   }
 
-  /// Registers a signature parameters factory for a specific host.
+  /// Registers a signature parameters factory for a specific host, matched without regard to case.
   ApproovMessageSigning putHostFactory(
       String host, SignatureParametersFactory factory) {
-    _hostFactories[host] = factory;
+    _hostFactories[host.toLowerCase()] = factory;
     return this;
   }
 
   /// Looks up the factory to use for the provided host.
   SignatureParametersFactory? _factoryForHost(String host) {
-    return _hostFactories[host] ?? _defaultFactory;
+    return _hostFactories[host.toLowerCase()] ?? _defaultFactory;
   }
 
   /// Builds signature parameters for the supplied URI if a factory is configured.

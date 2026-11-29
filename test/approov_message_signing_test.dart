@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:approov_service_flutter_httpclient/approov_service_flutter_httpclient.dart';
+import 'package:approov_service_flutter_httpclient/src/structured_fields.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:logger/logger.dart';
@@ -235,6 +236,49 @@ void main() {
     });
   });
 
+  group('signed components', () {
+    // gets the value of a derived component for a URI
+    String? component(String uri, String name) {
+      return _context(Uri.parse(uri)).getComponentValue(SfItem.string(name));
+    }
+
+    test('@target-uri leaves out the fragment', () {
+      expect(component('https://api.example.com/a?b=1#part', '@target-uri'),
+          'https://api.example.com/a?b=1');
+    });
+
+    test('@target-uri leaves out an explicit default port', () {
+      expect(component('https://api.example.com:443/a', '@target-uri'),
+          'https://api.example.com/a');
+      expect(component('http://api.example.com:80/a', '@target-uri'),
+          'http://api.example.com/a');
+      expect(component('https://api.example.com:8443/a', '@target-uri'),
+          'https://api.example.com:8443/a');
+    });
+
+    test('@authority brackets an IPv6 address', () {
+      expect(component('https://[::1]:8443/a', '@authority'), '[::1]:8443');
+      expect(
+          component('https://[2001:db8::1]/a', '@authority'), '[2001:db8::1]');
+      expect(component('https://api.example.com:443/a', '@authority'),
+          'api.example.com');
+    });
+
+    test('@query includes the leading question mark', () {
+      expect(
+          component('https://api.example.com/a?b=1&c=2', '@query'), '?b=1&c=2');
+      expect(component('https://api.example.com/a', '@query'), '?');
+    });
+
+    test('host factories are matched without regard to case', () {
+      final factory = _accountFactory();
+      final signing = ApproovMessageSigning()
+        ..putHostFactory('API.Example.COM', factory);
+      final uri = Uri.parse('https://api.example.com/a');
+      expect(signing.buildParametersFor(uri, _context(uri)), isNotNull);
+    });
+  });
+
   group('signing time', () {
     test('created and expires are taken from the server adjusted time',
         () async {
@@ -277,6 +321,17 @@ SignatureParametersFactory _accountFactory() {
       .setBaseParameters(
           SignatureParameters()..addComponentIdentifier('@method'))
       .setUseAccountMessageSigning();
+}
+
+// gets a signing context for a GET request to the URI with no headers
+ApproovSigningContext _context(Uri uri) {
+  return ApproovSigningContext(
+    requestMethod: 'GET',
+    uri: uri,
+    headers: <String, List<String>>{},
+    bodyBytes: null,
+    tokenHeaderName: null,
+  );
 }
 
 // _NoPinningMutator makes the default decisions without pinning, so that loopback requests can be sent
