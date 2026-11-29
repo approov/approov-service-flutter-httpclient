@@ -155,8 +155,7 @@ static const NSTimeInterval FETCH_CERTIFICATES_TIMEOUT = 3;
     // handler must still be called: returning without invoking it leaves URLSession
     // waiting for a disposition and the certificate fetch stalls until it times out.
     // Default handling hands the challenge back to the system, which is the valid
-    // fallback disposition (TESTING_REQUIREMENTS §4 "Authentication Challenge
-    // Dispositions Must Be Valid"). Never NSURLSessionAuthChallengeUseCredential with a
+    // fallback disposition. Never use NSURLSessionAuthChallengeUseCredential with a
     // nil credential, which is undefined behaviour per Apple's documentation.
     if (![challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
         completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
@@ -493,10 +492,8 @@ static BOOL ApproovHttpClientIsEnabled(void) {
                 return;
             }
             if (!sdkInitialized) {
-                // a matching-parameter re-initialization: the SDK reports it was
-                // already initialized (NO return with no error), which is treated
-                // as success (TESTING_REQUIREMENTS.md section 1, "Same Config
-                // Re-initialization"; matches approov-service-okhttp)
+                // the SDK is already initialized with the same parameters (NO return with no error),
+                // which is treated as success
                 NSLog(@"ApproovService: Approov SDK already initialized");
             }
         }

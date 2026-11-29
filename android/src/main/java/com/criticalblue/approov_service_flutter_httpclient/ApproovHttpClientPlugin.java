@@ -312,10 +312,7 @@ public class ApproovHttpClientPlugin implements FlutterPlugin, MethodCallHandler
         if ((initialConfig != null) && !initialConfig.isEmpty()) {
           boolean sdkInitialized = Approov.initialize(appContext, initialConfig, call.argument("updateConfig"), commentString);
           if (!sdkInitialized) {
-            // a matching-parameter re-initialization: the SDK reports it was
-            // already initialized, which is treated as success
-            // (TESTING_REQUIREMENTS.md section 1, "Same Config
-            // Re-initialization"; matches approov-service-okhttp)
+            // the SDK is already initialized with the same parameters, which is treated as success
             Log.d("ApproovService", "Approov SDK already initialized");
           }
         }
