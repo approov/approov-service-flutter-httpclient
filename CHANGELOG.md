@@ -13,9 +13,9 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - A failed token fetch only affects requests to your Approov API domains. Requests to other hosts are sent unchanged.
 - A failed secure string fetch no longer fails the request. The status name replaces the key, such as `X-Api-Key: REJECTED`. `UNKNOWN_KEY` and an empty secure string leave the value as your app wrote it. See [secure strings](ADVANCED.md#secure-strings).
 - Secure strings are substituted only over `https`. Each occurrence of a query parameter is substituted, and the rest of the query keeps its encoding. `substituteQueryParam` uses the same rules, without the `https` check.
-- A request sent before `initialize` goes out without Approov protection. 3.5.8 threw an exception. A request sent while `initialize` runs waits for it.
+- A request sent before `initialize` goes out without Approov protection, and the package logs a warning once. 3.5.8 threw an exception. A request sent while `initialize` runs waits for it, also when `initialize` leaves bypass mode.
 - `getLastARC()` makes no token fetch. It returns the ARC of the last fetch, or `""`.
-- The package adds no Approov token, secure strings or signature to a WebSocket upgrade request. Pinning still applies.
+- The package adds no Approov token, secure string headers or signature to a WebSocket upgrade request. Pinning still applies. See [limits](ADVANCED.md#limits) for query parameters.
 - The package follows redirects itself. It protects each redirect for its own target with a new token, pin check, secure strings and signature. The headers that the package added are not sent to the target. `response.redirects` lists the redirects. See [redirects](ADVANCED.md#redirects).
 - Logged URLs and exception messages leave out the user info, query and fragment.
 - Message signatures take `created` and `expires` from `getServerAdjustedCurrentTimeMS()`.
@@ -49,9 +49,9 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 
 ### Fixed
 - The package substitutes secure strings for APIs added with `approov api -add <domain> -noApproovToken`.
-- Each request's token is bound to the binding header value of that request.
+- Within one isolate, each request's token is bound to the binding header value of that request. The last value of the header is used.
 - Pins match a host without regard to case and a trailing dot.
-- `http://` requests, and requests to hosts that you did not add to Approov, are no longer probed or blocked by pinning.
+- `http://` requests, and requests to hosts that you did not add to Approov, are no longer probed or blocked by pinning. This is also true when the SDK forces the pins.
 - A factory whose parameters set no algorithm signs with the algorithms of the factory. An algorithm set in the base parameters is kept.
 - On iOS, an SDK exception when `initialize` reports the package version is logged and does not stop the app.
 
