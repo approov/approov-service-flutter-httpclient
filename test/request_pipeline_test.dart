@@ -55,6 +55,9 @@ class _Harness {
   String? bindingValue;
   final Map<String, String?> fetchBindings = {};
 
+  // a configuration that the SDK rejects on initialization, or null if none
+  String? rejectedConfig;
+
   // the time taken by each setDataHashInToken and token fetch call
   Duration sdkDelay = Duration.zero;
 
@@ -197,6 +200,12 @@ class _Harness {
   Future<dynamic> _handleBg(MethodCall call) async {
     calls.add(call);
     switch (call.method) {
+      case 'initialize':
+        if ((call.arguments as Map)['initialConfig'] == rejectedConfig) {
+          throw PlatformException(
+              code: 'Approov.initialize', message: 'different config');
+        }
+        return null;
       case 'getPins':
         return pins;
       default:
@@ -555,6 +564,17 @@ void main() {
 
       expect(harness.requests.single.header('Approov-Token'), isNull);
       expect(harness.calls, isEmpty);
+    });
+
+    test('a rejected second initialize leaves requests protected', () async {
+      await ApproovService.initialize('config');
+      harness.rejectedConfig = 'other-config';
+      await expectLater(ApproovService.initialize('other-config'),
+          throwsA(isA<ApproovException>()));
+
+      expect(await harness.send('https://api.example.com/path'), 200);
+      expect(harness.requests.single.header('Approov-Token'), 'approov-token');
+      expect(await ApproovService.isApproovProtectionEnabled(), isTrue);
     });
 
     test('a request that is not https is neither probed nor pinned', () async {
