@@ -2000,10 +2000,13 @@ class ApproovService {
   ///
   /// @param method is the HTTP request method
   /// @param uri is the original request URI
+  /// @param mutator is the service mutator that governs the request, or null for the current one
+  /// @param substituteQueryParams is false to leave the query of the URI as it is
   /// @return preparation payload with effective URI and processing decisions
   /// @throws ApproovException if preparation callbacks fail
   static Future<_ApproovRequestPreparation> _prepareRequestForApproov(
-      String method, Uri uri) async {
+      String method, Uri uri,
+      {ApproovServiceMutator? mutator, bool substituteQueryParams = true}) async {
     if (!(await _awaitProtectionForRequest())) {
       // Before initialization or in bypass mode (empty initial config): skip
       // Approov entirely for this real request. The mutator is deliberately never consulted for either
@@ -2017,12 +2020,12 @@ class ApproovService {
         shouldProcessApproov: false,
         shouldApplyPinning: false,
         requestMutations: ApproovRequestMutations(),
-        mutator: _serviceMutator,
+        mutator: mutator ?? _serviceMutator,
       );
     }
 
     // the mutator in force now governs the whole request
-    final serviceMutator = _serviceMutator;
+    final serviceMutator = mutator ?? _serviceMutator;
     final snapshot = _requestSnapshotFromUri(method, uri, const {});
     final shouldProcessApproov = await _invokeMutator(
         "handleInterceptorShouldProcessRequest",
@@ -2037,7 +2040,9 @@ class ApproovService {
 
     final requestMutations = ApproovRequestMutations();
     var effectiveUri = uri;
-    if (shouldProcessApproov && _substitutionQueryParams.isNotEmpty) {
+    if (shouldProcessApproov &&
+        substituteQueryParams &&
+        _substitutionQueryParams.isNotEmpty) {
       effectiveUri = await _substituteQueryParamsBeforeOpen(
           uri, serviceMutator, requestMutations);
     }
@@ -3220,6 +3225,21 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // the URL the app wrote, before any query substitution
   final Uri _appUri;
 
+  // the client that opened the request, which also opens the request for any redirect
+  final ApproovHttpClient _client;
+
+  // true if a redirect response is to be followed, which the request does itself rather than its delegate
+  bool _followRedirects = true;
+
+  // the headers the app wrote, captured before Approov changed the request
+  Map<String, List<String>> _appHeaders = <String, List<String>>{};
+
+  // the redirects followed to reach this request
+  final List<RedirectInfo> _redirects = <RedirectInfo>[];
+
+  // the response of the request, after any redirects, once close has been called
+  Future<HttpClientResponse>? _closeFuture;
+
   // list of write operations (that update the body of the request) which have been delayed until there
   // is a possibility of updating the headers in the request with Approov
   List<_PendingWriteOp> _pendingWriteOps = <_PendingWriteOp>[];
@@ -3238,17 +3258,23 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // @param requestMutations tracks all request mutations for callback reporting
   // @param mutator is the service mutator that governs the request
   // @param appUri is the URL the app wrote, before any query substitution
+  // @param client is the client that opened the request
   _ApproovHttpClientRequest(
     HttpClientRequest request, {
     required bool shouldProcessApproov,
     required ApproovRequestMutations requestMutations,
     required ApproovServiceMutator mutator,
     required Uri appUri,
+    required ApproovHttpClient client,
   })  : _shouldProcessApproov = shouldProcessApproov,
         _requestMutations = requestMutations,
         _mutator = mutator,
-        _appUri = appUri {
+        _appUri = appUri,
+        _client = client {
     _delegateRequest = request;
+
+    // the delegate never follows a redirect, as each redirect is protected afresh for its target
+    _delegateRequest.followRedirects = false;
   }
 
   // Updates the request if that is required. This may require the headers to be updated and therefore it cannot be
@@ -3256,6 +3282,13 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // Thus pending write operations are held and issue after the header updates.
   Future _updateRequestIfRequired() async {
     if (!_requestUpdated) {
+      // keep the headers the app wrote, so that a redirect can be given them without the changes of Approov
+      final appHeaders = <String, List<String>>{};
+      _delegateRequest.headers.forEach((name, values) {
+        appHeaders[name] = List<String>.of(values);
+      });
+      _appHeaders = appHeaders;
+
       final Uint8List? pendingBodyBytes = _snapshotPendingBodyBytes();
       // update the request while the headers can still be mutated; a failure aborts the delegate request,
       // so that it is never sent, and any error that is not an ApproovException is converted to one
@@ -3358,8 +3391,10 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   @override
   List<Cookie> get cookies => _delegateRequest.cookies;
 
+  // the delegate request completes with the first response, so done gives the response after any redirects
   @override
-  Future<HttpClientResponse> get done => _delegateRequest.done;
+  Future<HttpClientResponse> get done =>
+      _delegateRequest.done.then((response) => _closeFuture ?? Future.value(response));
 
   @override
   set encoding(Encoding _encoding) => _delegateRequest.encoding = _encoding;
@@ -3367,10 +3402,14 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   Encoding get encoding => _delegateRequest.encoding;
 
   @override
-  set followRedirects(bool _followRedirects) =>
-      _delegateRequest.followRedirects = _followRedirects;
+  set followRedirects(bool followRedirects) {
+    // the delegate setter throws a StateError once the request has been sent
+    _delegateRequest.followRedirects = false;
+    _followRedirects = followRedirects;
+  }
+
   @override
-  bool get followRedirects => _delegateRequest.followRedirects;
+  bool get followRedirects => _followRedirects;
 
   @override
   HttpHeaders get headers => _delegateRequest.headers;
@@ -3428,9 +3467,138 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   }
 
   @override
-  Future<HttpClientResponse> close() async {
+  Future<HttpClientResponse> close() {
+    return _closeFuture ??= _closeAndFollowRedirects();
+  }
+
+  /// Sends the request and follows any redirect of the response, with the rules dart:io applies to its own
+  /// requests: a GET or HEAD follows 301, 302, 303, 307 and 308, a POST follows only 303 (as a GET), and
+  /// at most maxRedirects redirects are followed. The body of a redirect response is drained.
+  ///
+  /// @return the response after any redirects
+  /// @throws ApproovException if the request, or the request for a redirect, is to be aborted
+  /// @throws RedirectException if a redirect cannot be followed
+  Future<HttpClientResponse> _closeAndFollowRedirects() async {
     await _updateRequestIfRequired();
-    return _delegateRequest.close();
+    final response =
+        _ApproovHttpClientResponse(await _delegateRequest.close(), this);
+    if (!_followRedirects || !response.isRedirect) return response;
+
+    // drain the redirect response, and only follow it if the limit is not reached
+    await response.drain<void>();
+    if (_redirects.length >= maxRedirects) {
+      throw RedirectException("Redirect limit exceeded", _redirects);
+    }
+    return response.redirect();
+  }
+
+  /// Follows a redirect response with a new request through the same ApproovHttpClient, so that the target
+  /// gets its own token, pinning, secure strings and signature, with the service mutator of this request.
+  /// The new request has the headers the app wrote, with the placeholders of any secure strings, and the
+  /// query of the target is not substituted. As dart:io does, the method is GET after a 303 to a POST, a
+  /// relative location is resolved against the URL the app wrote, and the authorization, www-authenticate,
+  /// cookie and cookie2 headers are only sent to the same host or one of its subdomains.
+  ///
+  /// @param response is the redirect response
+  /// @param method is the method for the new request, or null to derive it from the response
+  /// @param url is the URL for the new request, or null to use the Location header of the response
+  /// @param followLoops is true to follow a location that has already been followed
+  /// @return the response of the new request
+  /// @throws RedirectException if the response has no Location header or the redirect is a loop
+  Future<HttpClientResponse> _redirect(HttpClientResponse response,
+      String? method, Uri? url, bool? followLoops) {
+    // the method changes to GET only for a 303 to a POST
+    final String redirectMethod = method ??
+        (((response.statusCode == HttpStatus.seeOther) && (this.method == "POST"))
+            ? "GET"
+            : this.method);
+
+    // the location is kept as the server wrote it for the redirect information
+    Uri? location = url;
+    if (location == null) {
+      final String? header = response.headers.value(HttpHeaders.locationHeader);
+      if (header == null) {
+        throw RedirectException(
+            "Server response has no Location header for redirect", _redirects);
+      }
+      location = Uri.parse(header);
+    }
+    final Uri redirectLocation = location;
+    if (followLoops != true) {
+      for (final redirect in _redirects) {
+        if (redirect.location == redirectLocation) {
+          return Future.error(
+              RedirectException("Redirect loop detected", _redirects));
+        }
+      }
+    }
+
+    // open the new request for the target and give it the headers it may carry
+    final Uri target = _appUri.resolveUri(redirectLocation);
+    Log.d("${ApproovHttpClient.TAG}: following redirect ${response.statusCode} from "
+        "${_appUri.host} to ${target.host}");
+    return _client
+        ._openRedirect(redirectMethod, target, _mutator)
+        .then((redirectRequest) {
+      redirectRequest
+        ..followRedirects = _followRedirects
+        ..maxRedirects = maxRedirects;
+      _redirectHeaders().forEach((name, values) {
+        if ((redirectRequest.headers[name] == null) &&
+            _shouldCopyHeaderOnRedirect(name, _appUri, target)) {
+          redirectRequest.headers.set(name, values, preserveHeaderCase: true);
+        }
+      });
+      redirectRequest.headers.chunkedTransferEncoding = false;
+      redirectRequest.contentLength = 0;
+      redirectRequest._redirects
+        ..addAll(_redirects)
+        ..add(_ApproovRedirectInfo(
+            response.statusCode, redirectMethod, redirectLocation));
+      return redirectRequest.close();
+    });
+  }
+
+  /// Gets the headers that a request for a redirect may carry: the headers the app wrote and, as dart:io
+  /// writes the cookies of a request into its cookie header, those cookies.
+  ///
+  /// @return the headers by name
+  Map<String, List<String>> _redirectHeaders() {
+    final headers = <String, List<String>>{};
+    _appHeaders.forEach((name, values) => headers[name] = List<String>.of(values));
+    if (cookies.isNotEmpty) {
+      final cookieHeader = cookies
+          .map((cookie) => "${cookie.name}=${cookie.value}")
+          .join("; ");
+      final String name = headers.keys.firstWhere(
+          (name) => name.toLowerCase() == HttpHeaders.cookieHeader,
+          orElse: () => HttpHeaders.cookieHeader);
+      headers.putIfAbsent(name, () => <String>[]).add(cookieHeader);
+    }
+    return headers;
+  }
+
+  /// Determines if a header is copied to the request for a redirect, as dart:io does: every header is
+  /// copied to the same host or one of its subdomains, and every header but the credentials to another.
+  ///
+  /// @param name is the name of the header
+  /// @param originalUrl is the URL of the request that was redirected
+  /// @param redirectUrl is the URL of the request for the redirect
+  /// @return true if the header is copied
+  static bool _shouldCopyHeaderOnRedirect(
+      String name, Uri originalUrl, Uri redirectUrl) {
+    final bool isSubdomain = redirectUrl.isScheme(originalUrl.scheme) &&
+        (redirectUrl.port == originalUrl.port) &&
+        ((redirectUrl.host == originalUrl.host) ||
+            redirectUrl.host.endsWith(".${originalUrl.host}"));
+    if (isSubdomain) return true;
+    const credentialHeaders = [
+      "authorization",
+      "www-authenticate",
+      "cookie",
+      "cookie2",
+    ];
+    return !credentialHeaders.contains(name.toLowerCase());
   }
 
   @override
@@ -3482,6 +3650,87 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
       _pendingWriteOps.add(pendingWriteOp);
     }
   }
+}
+
+// _ApproovRedirectInfo describes a redirect followed by an ApproovHttpClient request.
+class _ApproovRedirectInfo implements RedirectInfo {
+  /// Creates the information for a redirect.
+  ///
+  /// @param statusCode is the status code of the redirect response
+  /// @param method is the method of the request for the redirect
+  /// @param location is the location of the redirect, as the server wrote it
+  const _ApproovRedirectInfo(this.statusCode, this.method, this.location);
+
+  @override
+  final int statusCode;
+
+  @override
+  final String method;
+
+  @override
+  final Uri location;
+}
+
+// _ApproovHttpClientResponse is the response of an ApproovHttpClient request. It delegates to the response of
+// the delegate request, but lists the redirects the request followed and follows a redirect itself.
+class _ApproovHttpClientResponse extends StreamView<List<int>>
+    implements HttpClientResponse {
+  // response to be delegated to
+  final HttpClientResponse _delegateResponse;
+
+  // the request the response is for
+  final _ApproovHttpClientRequest _request;
+
+  /// Creates a response that delegates to the response of a delegate request.
+  ///
+  /// @param response is the response to be delegated to
+  /// @param request is the request the response is for
+  _ApproovHttpClientResponse(HttpClientResponse response, this._request)
+      : _delegateResponse = response,
+        super(response);
+
+  @override
+  int get statusCode => _delegateResponse.statusCode;
+
+  @override
+  String get reasonPhrase => _delegateResponse.reasonPhrase;
+
+  @override
+  int get contentLength => _delegateResponse.contentLength;
+
+  @override
+  HttpClientResponseCompressionState get compressionState =>
+      _delegateResponse.compressionState;
+
+  @override
+  bool get persistentConnection => _delegateResponse.persistentConnection;
+
+  @override
+  bool get isRedirect => _delegateResponse.isRedirect;
+
+  @override
+  List<RedirectInfo> get redirects => _request._redirects;
+
+  @override
+  Future<HttpClientResponse> redirect(
+      [String? method, Uri? url, bool? followLoops]) {
+    return _request._redirect(this, method, url, followLoops);
+  }
+
+  @override
+  HttpHeaders get headers => _delegateResponse.headers;
+
+  @override
+  Future<Socket> detachSocket() => _delegateResponse.detachSocket();
+
+  @override
+  List<Cookie> get cookies => _delegateResponse.cookies;
+
+  @override
+  X509Certificate? get certificate => _delegateResponse.certificate;
+
+  @override
+  HttpConnectionInfo? get connectionInfo => _delegateResponse.connectionInfo;
 }
 
 /// ApproovHttpClient is a drop-in replacement for the Dart IO library's HttpClient. If Approov is configured to protect
@@ -3846,46 +4095,59 @@ class ApproovHttpClient implements HttpClient {
     return futureDelegateClient;
   }
 
+  /// Opens a request whose Approov processing has been prepared, through the delegate client for its URL.
+  ///
+  /// @param method is the HTTP request method
+  /// @param preparation is the prepared processing of the request
+  /// @return the request
+  Future<_ApproovHttpClientRequest> _openPrepared(
+      String method, _ApproovRequestPreparation preparation) async {
+    var delegateClient = await _getDelegateHttpClient(
+      preparation.uri,
+      shouldApplyPinning: preparation.shouldApplyPinning,
+    );
+    if (delegateClient == null) delegateClient = _noConnectionClient;
+    return delegateClient.openUrl(method, preparation.uri).then((request) {
+      return _ApproovHttpClientRequest(
+        request,
+        shouldProcessApproov: preparation.shouldProcessApproov,
+        requestMutations: preparation.requestMutations,
+        mutator: preparation.mutator,
+        appUri: preparation.appUri,
+        client: this,
+      );
+    });
+  }
+
+  /// Opens the request for a redirect, with the service mutator of the request that was redirected. The
+  /// query of the target is not substituted, as the server wrote that URL.
+  ///
+  /// @param method is the HTTP request method
+  /// @param url is the target of the redirect
+  /// @param mutator is the service mutator of the request that was redirected
+  /// @return the request
+  Future<_ApproovHttpClientRequest> _openRedirect(
+      String method, Uri url, ApproovServiceMutator mutator) async {
+    final preparation = await ApproovService._prepareRequestForApproov(
+        method, url,
+        mutator: mutator, substituteQueryParams: false);
+    return _openPrepared(method, preparation);
+  }
+
   @override
   Future<HttpClientRequest> open(
       String method, String host, int port, String path) async {
     Uri url = Uri(scheme: "https", host: host, port: port, path: path);
     final preparation =
         await ApproovService._prepareRequestForApproov(method, url);
-    var delegateClient = await _getDelegateHttpClient(
-      preparation.uri,
-      shouldApplyPinning: preparation.shouldApplyPinning,
-    );
-    if (delegateClient == null) delegateClient = _noConnectionClient;
-    return delegateClient.openUrl(method, preparation.uri).then((request) {
-      return _ApproovHttpClientRequest(
-        request,
-        shouldProcessApproov: preparation.shouldProcessApproov,
-        requestMutations: preparation.requestMutations,
-        mutator: preparation.mutator,
-        appUri: preparation.appUri,
-      );
-    });
+    return _openPrepared(method, preparation);
   }
 
   @override
   Future<HttpClientRequest> openUrl(String method, Uri url) async {
     final preparation =
         await ApproovService._prepareRequestForApproov(method, url);
-    var delegateClient = await _getDelegateHttpClient(
-      preparation.uri,
-      shouldApplyPinning: preparation.shouldApplyPinning,
-    );
-    if (delegateClient == null) delegateClient = _noConnectionClient;
-    return delegateClient.openUrl(method, preparation.uri).then((request) {
-      return _ApproovHttpClientRequest(
-        request,
-        shouldProcessApproov: preparation.shouldProcessApproov,
-        requestMutations: preparation.requestMutations,
-        mutator: preparation.mutator,
-        appUri: preparation.appUri,
-      );
-    });
+    return _openPrepared(method, preparation);
   }
 
   @override
