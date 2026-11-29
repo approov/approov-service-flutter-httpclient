@@ -280,10 +280,11 @@ class SignatureParametersFactory {
         : SignatureParameters();
     params.debugMode = _debugMode;
 
-    // a single signature sets its algorithm here, while more than one leaves it unset so that a
-    // signature is produced for each configured algorithm
+    // a single signature sets its algorithm here, unless the base parameters already name one, while
+    // more than one leaves it unset so that a signature is produced for each configured algorithm
     final algs = getAlgs();
-    if (algs.length == 1) params.setAlg(algs.single);
+    if ((algs.length == 1) && (params.algorithmIdentifier == null))
+      params.setAlg(algs.single);
 
     // the signing time is the server adjusted time set by the service layer, or the device clock
     final now = (context._signingTimeMillis ??

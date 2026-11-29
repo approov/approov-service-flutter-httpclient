@@ -2596,16 +2596,13 @@ class ApproovService {
         }
       });
     } catch (err) {
-      // Typed classification (never string matching, which silently flips
-      // fail-closed to fail-open when a message is reworded): only the two
-      // deliberate fail-closed conditions -
-      // a required body digest that cannot be generated, and an unsupported
-      // signing algorithm - abort the request, mirroring
-      // approov-service-okhttp. Everything else proceeds unsigned; the
-      // backend is the enforcement point.
+      // only a required body digest that cannot be generated and an unsupported signing algorithm
+      // fail the request, with the original as its error, while anything else proceeds unsigned as
+      // the backend is the enforcement point
       if (err is RequiredBodyDigestException ||
           err is UnsupportedSignatureAlgorithmException) {
-        throw ApproovException("Message signing failed: $err");
+        throw approovStandardDecision(
+            ApproovException("Message signing failed: $err", error: err));
       }
       Log.e("$TAG: Message signing: failed to add the signatures, proceeding unsigned: $err");
     }

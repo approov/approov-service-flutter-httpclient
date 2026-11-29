@@ -439,6 +439,34 @@ void main() {
       await expectLater(send(), throwsA(isA<ApproovException>()));
     });
 
+    test('an algorithm set in the base parameters is kept', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory: SignatureParametersFactory.generateDefaultFactory(
+              overrideBase: SignatureParameters()
+                ..addComponentIdentifier('@method')
+                ..setAlg('rsa-pss-sha512')));
+      await expectLater(
+          send(),
+          throwsA(isA<ApproovException>().having((e) => e.error, 'error',
+              isA<UnsupportedSignatureAlgorithmException>())));
+    });
+
+    test('a signer mutator fails an unsupported algorithm with the original error', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.setServiceMutator(ApproovDefaultMessageSigning()
+          .setDefaultFactory(SignatureParametersFactory.generateDefaultFactory(
+              overrideBase: SignatureParameters()
+                ..addComponentIdentifier('@method')
+                ..setAlg('rsa-pss-sha512'))));
+      await expectLater(
+          send(),
+          throwsA(isA<ApproovException>().having((e) => e.error, 'error',
+              isA<UnsupportedSignatureAlgorithmException>())));
+    });
+
     test('the debug digest has a member per signature', () async {
       answerSigning();
       await initialize();
