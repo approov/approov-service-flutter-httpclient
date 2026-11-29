@@ -62,7 +62,7 @@ void main() {
           'https://api.example.com'),
       isFalse,
       reason: 'a URL the SDK does not protect must not be mutated at all - no '
-          'token, and no secure-string substitution (TESTING_REQUIREMENTS §2)',
+          'token, and no secure-string substitution',
     );
     expect(
       () => mutator.handleInterceptorFetchTokenResult(
@@ -83,9 +83,7 @@ void main() {
     );
     // setUseApproovStatusIfNoToken(true) is a backend-visibility feature and must
     // never decide whether a request is allowed to continue. The default mutator
-    // is fail-closed for every status except SUCCESS and NO_APPROOV_SERVICE
-    // (TESTING_REQUIREMENTS §3 "Default Mutator Behavior"). This deliberately
-    // diverges from approov-service-okhttp, which still has the escape hatch.
+    // is fail-closed for every status except SUCCESS and NO_APPROOV_SERVICE.
     expect(
       () => mutator.handleInterceptorFetchTokenResult(
           _result(ApproovTokenFetchStatus.NO_NETWORK,
@@ -123,8 +121,7 @@ void main() {
     );
     expect(
       // NO_APPROOV_SERVICE proceeds, matching approov-service-okhttp: the request
-      // goes out unmodified rather than failing during an Approov outage
-      // (TESTING_REQUIREMENTS §2 "Missing Artifacts Fallback").
+      // goes out unmodified rather than failing during an Approov outage.
       mutator.handleInterceptorFetchTokenResult(
           _result(ApproovTokenFetchStatus.NO_APPROOV_SERVICE,
               useApproovStatusIfNoToken: true),

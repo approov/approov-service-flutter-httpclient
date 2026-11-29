@@ -395,7 +395,7 @@ class ApproovService {
   ///
   /// The network-related statuses are only reachable here through a custom
   /// mutator that deliberately returns true for them; the default mutator
-  /// fails closed on all three (TESTING_REQUIREMENTS §3).
+  /// fails closed on all three.
   ///
   /// @param status is the token fetch status to evaluate
   /// @return true if this status is allowed to be injected as fallback
@@ -415,8 +415,8 @@ class ApproovService {
   /// request.
   ///
   /// The placeholder then travels where a credential belongs, and no exception is
-  /// raised, so this log is the only evidence the decision was taken
-  /// (`TESTING_REQUIREMENTS.md` §3). Level depends on who decided: `UNKNOWN_KEY` is
+  /// raised, so this log is the only evidence the decision was taken.
+  /// Level depends on who decided: `UNKNOWN_KEY` is
   /// the default mutator reporting a key this account does not define, which is a
   /// configuration state and logged at warning. Any other status can only reach here
   /// because a custom mutator overrode a policy that would otherwise have failed the
@@ -536,8 +536,8 @@ class ApproovService {
     // unpublished, _requireInitialized() would resolve instantly against the
     // stale bypass future, and every request issued during the upgrade would go
     // out with no token and no Approov pinning because _isApproovActive is still
-    // false. The "Empty Then Valid Configuration" upgrade the spec supports
-    // (TESTING_REQUIREMENTS §1) must gate traffic until it resolves.
+    // false. An upgrade from an empty configuration to a valid one must gate
+    // traffic until it resolves.
     final bool alreadyProtected = _isInitialized && _isApproovActive;
     final attemptedInitialization = _initializeAsync(config, comment);
     if (!alreadyProtected) {
@@ -557,9 +557,8 @@ class ApproovService {
     // re-initialization continue to be served under the config that is actually
     // still in force. Publishing the in-flight attempt would fail every
     // concurrent request with that attempt's error even though the layer remains
-    // fully functional under the original config (TESTING_REQUIREMENTS §1
-    // "Different Config Failure State": if the layer was protecting traffic with
-    // the original config it continues to do so).
+    // fully functional under the original config: a layer that was protecting
+    // traffic with the original config continues to do so.
     try {
       await attemptedInitialization;
     } catch (_) {
@@ -615,10 +614,8 @@ class ApproovService {
           config.isEmpty &&
           _isApproovActive) {
         // Empty configuration after a valid/protected initialization is
-        // ignored outright, regardless of any "reinit" comment - it must never
-        // silently drop an already-active configuration back into bypass mode
-        // (see TESTING_REQUIREMENTS.md §1, "Empty Configuration after Valid
-        // Configuration").
+        // ignored outright, regardless of any comment - it must never
+        // silently drop an already-active configuration back into bypass mode.
         Log.d(
             "$TAG: $isolate initialization ignoring empty configuration; already initialized");
       } else {
@@ -646,9 +643,7 @@ class ApproovService {
           // locally in that case would make only this isolate run unprotected
           // while isApproovEnabled() (native-backed) still reports true, so
           // query native and record protected mode instead
-          // (TESTING_REQUIREMENTS.md §1, "Empty Configuration after Valid
-          // Configuration": the empty call must not affect existing
-          // functionality).
+          // (the empty call must not affect existing functionality).
           String effectiveConfig = config;
           if (config.isEmpty) {
             // Ask the native layer whether the process is already protected. The
@@ -658,8 +653,7 @@ class ApproovService {
             // channel does not silently become an assumption of bypass.
             //
             // If neither channel can answer, bypass is assumed, because
-            // TESTING_REQUIREMENTS.md section 1 requires an empty config with no
-            // prior initialization to enter bypass mode. Note that this is the
+            // an empty config with no prior initialization must enter bypass mode. Note that this is the
             // permissive outcome: no token injection and no Approov pinning. It is
             // therefore logged at error level rather than passed over quietly, so an
             // isolate running unprotected because a probe failed is visible in the
@@ -706,8 +700,7 @@ class ApproovService {
           // would wipe the runtime configuration (token headers, substitution
           // maps, exclusion regexes, mutator) while _initialConfig still named
           // the previous config, leaving a half-applied state behind a failed
-          // attempt. TESTING_REQUIREMENTS §1 "Service-Layer State Only Updated
-          // On Success" forbids exactly that.
+          // attempt. State must only change on success.
           _resetServiceStateAfterSuccessfulInitialization();
           _isInitialized = true;
           _initialConfig = effectiveConfig;
@@ -829,10 +822,9 @@ class ApproovService {
     } else if (statusFallbackValue != null) {
       // No token is available. The header is emitted only when
       // setUseApproovStatusIfNoToken(true) is active, carrying the fetch status
-      // name so the backend has evidence that Approov processing ran
-      // (TESTING_REQUIREMENTS §2 "Token Fallback Status"). With the fallback
+      // name so the backend has evidence that Approov processing ran. With the fallback
       // disabled the header is omitted entirely rather than sent empty or
-      // prefix-only, as §2 "Missing Artifacts Fallback" requires.
+      // prefix-only.
       setHeader(_approovTokenHeader, _approovTokenPrefix + statusFallbackValue);
       requestMutations.setTokenHeaderKey(_approovTokenHeader);
     }
@@ -958,8 +950,7 @@ class ApproovService {
 
   /// Snapshot of the mutable runtime configuration, so tests can assert that a
   /// successful (re-)initialization resets every field
-  /// (TESTING_REQUIREMENTS.md §1, "Service-Layer State Only Updated On
-  /// Success") rather than the subset with individual getters.
+  /// rather than the subset with individual getters.
   @visibleForTesting
   static Map<String, Object?> runtimeStateForTesting() => <String, Object?>{
         'approovTokenHeader': _approovTokenHeader,
@@ -1876,8 +1867,8 @@ class ApproovService {
         return uri.replace(queryParameters: updatedParams);
       } else if (shouldSubstitute && secureString != null) {
         // An empty secure string would rewrite the parameter to `key=`, losing the
-        // placeholder the backend needs to see. TESTING_REQUIREMENTS §2 "Missing
-        // Artifacts Fallback": leave it untouched. Warning rather than debug, for
+        // placeholder the backend needs to see. Leave it
+        // untouched. Warning rather than debug, for
         // the reason given at the header substitution site.
         Log.w("$TAG: query substitution for $queryParameter skipped, the secure "
             "string is empty - the placeholder is left in place");
@@ -1928,7 +1919,7 @@ class ApproovService {
       // dart:io fixes the URI at openUrl() time - so it runs ahead of the token
       // fetch that would otherwise classify the URL. Classify it here instead:
       // a URL the SDK does not protect must not have a secure string resolved
-      // into it (TESTING_REQUIREMENTS §2 "Unprotected Request Processing"), or
+      // into it, or
       // the secret travels to a host Approov neither tokenizes nor pins. The
       // fetch result is discarded; the SDK caches the token, so the later fetch
       // in _updateRequest is served from that cache.
@@ -2139,8 +2130,7 @@ class ApproovService {
           requestMutations.addSubstitutionHeaderKey(header);
         } else if (shouldSubstitute && secureString != null) {
           // An empty secure string is not a value: overwriting here would leave an
-          // empty or prefix-only header, which TESTING_REQUIREMENTS §2 "Missing
-          // Artifacts Fallback" forbids. The placeholder stays in place, matching
+          // empty or prefix-only header, which must not happen. The placeholder stays in place, matching
           // approov-service-retrofit. Logged at warning, not debug: the default
           // logging level is WARNING, so a debug line is invisible in the field and
           // the placeholder would travel with no signal at all.
@@ -2157,8 +2147,7 @@ class ApproovService {
     // come from the token itself: install signing is verified against the public key
     // carried in the Approov token, and account signing uses the `mskid` claim inside
     // it. A SUCCESS with an empty token therefore has neither, so signing headers
-    // would be unverifiable by any backend (TESTING_REQUIREMENTS §2 "Missing
-    // Artifacts Fallback": sign only when the required artifacts exist). Skipping is
+    // would be unverifiable by any backend (sign only when the required artifacts exist). Skipping is
     // the fail-open outcome the layer already applies elsewhere in the signing flow.
     if (_messageSigning != null &&
         fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS) {
@@ -2272,7 +2261,7 @@ class ApproovService {
     } catch (err) {
       // Typed classification (never string matching, which silently flips
       // fail-closed to fail-open when a message is reworded): only the two
-      // deliberate fail-closed conditions from TESTING_REQUIREMENTS.md §5 -
+      // deliberate fail-closed conditions -
       // a required body digest that cannot be generated, and an unsupported
       // or missing signing algorithm - abort the request, mirroring
       // approov-service-okhttp. Everything else proceeds unsigned; the

@@ -1,4 +1,4 @@
-// Regression cover for TESTING_REQUIREMENTS.md §2 "Unprotected Request Processing": a URL the
+// Regression cover for a URL the
 // Approov SDK does not protect must be forwarded without tokens, trace headers, message signing or
 // **string substitutions**.
 //
@@ -169,7 +169,7 @@ void main() {
     expect(preparation.uri.queryParameters['api_key'], 'secret-id');
   });
   test('an empty secure string leaves the query placeholder in place', () async {
-    // TESTING_REQUIREMENTS §2 "Missing Artifacts Fallback": an empty value is not a value. Rewriting
+    // An empty value is not a value. Rewriting
     // the parameter to `api_key=` would destroy the placeholder the backend needs to see, and the
     // header equivalent would send an empty or prefix-only header.
     fgHandler = (MethodCall call) async {

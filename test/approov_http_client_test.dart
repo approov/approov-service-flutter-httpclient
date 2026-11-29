@@ -318,7 +318,7 @@ void main() {
 
   test('NO_APPROOV_SERVICE omits the token header when the fallback is off',
       () async {
-    // TESTING_REQUIREMENTS §2 "Missing Artifacts Fallback": empty token values must be omitted,
+    // Empty token values must be omitted,
     // never sent as an empty-valued header. Status evidence belongs behind
     // setUseApproovStatusIfNoToken(true) instead.
     final headers = <String, String>{};
@@ -402,7 +402,7 @@ void main() {
   });
 
   test('an empty secure string leaves the header placeholder in place', () async {
-    // TESTING_REQUIREMENTS §2 "Missing Artifacts Fallback": an empty secure string is not a value.
+    // An empty secure string is not a value.
     // Substituting it would leave an empty (or prefix-only) header where the app put a placeholder, so
     // the backend loses both the secret and the evidence of what was meant to be there.
     final observedHeaders = <String, List<String>>{};
@@ -479,8 +479,7 @@ void main() {
   test('a SUCCESS fetch with no token does not add signing headers', () async {
     // Both signing artifacts come from the token: install signing is verified against the public key
     // inside it, account signing uses its `mskid` claim. A SUCCESS with an empty token has neither, so
-    // signature headers would be unverifiable by any backend (TESTING_REQUIREMENTS §2 "Missing
-    // Artifacts Fallback").
+    // signature headers would be unverifiable by any backend.
     final observedHeaders = <String, List<String>>{};
     final calls = <String>[];
 
@@ -763,7 +762,7 @@ void main() {
     ApproovService.setServiceMutator(_SkipPinningMutator());
     // A GET has no body, so a REQUIRED body digest cannot be generated. This
     // is one of the two deliberate fail-closed signing conditions
-    // (TESTING_REQUIREMENTS.md section 5): the request must abort, not go out
+    // the request must abort, not go out
     // unsigned.
     ApproovService.enableMessageSigning(
       defaultFactory: SignatureParametersFactory()
@@ -1045,7 +1044,7 @@ void main() {
   test('a mutator-allowed substitution skip is logged at error level', () async {
     // The placeholder travels where a credential belongs and no exception is
     // raised, so this log is the only evidence the decision was taken
-    // (TESTING_REQUIREMENTS.md section 3). Asserting the level matters: the default
+    // Asserting the level matters: the default
     // logging level is WARNING, so a debug or info line would be invisible.
     final captured = <LogEvent>[];
     void listener(LogEvent event) => captured.add(event);
@@ -1178,7 +1177,7 @@ void main() {
         sequence, ['setDataHashInToken-complete', 'fetchApproovToken-start'],
         reason: 'the binding hash must reach native (awaited) before the '
             'token fetch starts, or the pay claim can be missing from the '
-            'issued token (TESTING_REQUIREMENTS.md section 2, Token Binding)');
+            'issued token');
   });
 }
 

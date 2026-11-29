@@ -125,9 +125,6 @@ is allowed to continue, so enabling it can never let a request go out after the 
 `MITM_DETECTED`. A custom mutator that overrides `handleInterceptorFetchTokenResult` and returns `true`
 for one of these statuses still gets the status injected into the token header when the flag is on.
 
-> `approov-service-okhttp` still carries the `useApproovStatusIfNoToken` escape hatch on this path, so
-> this layer deliberately diverges from it until that layer receives the matching fix.
-
 ### `NO_APPROOV_SERVICE` handling
 
 When the Approov service is unavailable the **token fetch** proceeds without a token, so an Approov
@@ -151,10 +148,6 @@ proceed instead.
 An empty-valued or prefix-only token header (`Approov-Token:` / `Approov-Token: Bearer `) is never sent.
 Backend evidence that Approov processing ran is available through `setUseApproovStatusIfNoToken(true)`,
 which is the mechanism intended for it.
-
-> This layer deliberately diverges from `approov-service-okhttp` on two points here, until that layer
-> receives the matching fixes: okhttp's `buildTokenHeaderValue` returns `prefix + token`, so it still
-> emits the empty/prefix-only header for this status, and its substitution handlers still throw for it.
 
 ### `setApproovHeader(String header, String? prefix)`
 
@@ -229,8 +222,7 @@ Removes automatic query substitution for a key.
 ### `substituteQueryParam(Uri uri, String queryParameter)`
 
 Performs explicit one-off query substitution and returns the resulting URI. Returns the URI unchanged
-when the secure string is unavailable or empty — the placeholder is never replaced by an empty value
-(`TESTING_REQUIREMENTS.md` §2 "Missing Artifacts Fallback"), and in bypass mode this is a pass-through
+when the secure string is unavailable or empty — the placeholder is never replaced by an empty value, and in bypass mode this is a pass-through
 no-op.
 
 Unlike the automatic paths, this is not gated by the pre-open URL classification, so it is the escape

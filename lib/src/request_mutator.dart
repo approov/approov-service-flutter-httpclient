@@ -460,8 +460,7 @@ class ApproovServiceMutator {
   /// - throws [ApproovException] for all other statuses
   ///
   /// The default mutator is fail-closed for every status except `SUCCESS` and
-  /// `NO_APPROOV_SERVICE` (TESTING_REQUIREMENTS §3 "Default Mutator
-  /// Behavior"). A custom mutator overriding this method may return true for a
+  /// `NO_APPROOV_SERVICE`. A custom mutator overriding this method may return true for a
   /// network-failure status; the service layer then still injects the fetch
   /// status into the token header when `setUseApproovStatusIfNoToken(true)` is
   /// active, so backend visibility remains available to callers that
@@ -485,21 +484,16 @@ class ApproovServiceMutator {
         // path. The status fallback is a backend-visibility feature and must
         // never decide whether a request is allowed to continue - enabling it
         // must not let a request proceed after the SDK reported
-        // MITM_DETECTED. TESTING_REQUIREMENTS §3 requires the default mutator
-        // to be fail-closed for every status except SUCCESS and
+        // MITM_DETECTED. The default mutator must be fail-closed for every status except SUCCESS and
         // NO_APPROOV_SERVICE. Override this method in a custom mutator to
         // express a per-status policy; the fallback injection still applies
         // when such a mutator returns true.
-        //
-        // NOTE: approov-service-okhttp still has the useApproovStatusIfNoToken
-        // escape here, so this layer deliberately diverges from it until that
-        // layer receives the matching fix.
         throw ApproovNetworkException(
             "Approov token fetch for $url: ${status.name}");
       case ApproovTokenFetchStatus.NO_APPROOV_SERVICE:
         // The Approov service is unavailable, but the request proceeds
         // unmodified so an outage does not take the app offline
-        // (TESTING_REQUIREMENTS §2 "Missing Artifacts Fallback"). No token is
+        // No token is
         // available, so no token header is emitted unless
         // setUseApproovStatusIfNoToken(true) is active, in which case the
         // status name is injected as backend evidence. This mirrors
@@ -512,8 +506,7 @@ class ApproovServiceMutator {
         // the token, this is what keeps secure-string substitution off
         // unprotected domains: returning true here would let a header or query
         // placeholder be resolved and sent to a host Approov neither tokenizes
-        // nor pins, which is exactly the MitM exposure TESTING_REQUIREMENTS §2
-        // ("Unprotected Request Processing") forbids. Matches
+        // nor pins, which is exactly the MitM exposure to avoid. Matches
         // approov-service-okhttp, whose default mutator returns false for both
         // of these for the same stated reason.
         return false;

@@ -164,8 +164,7 @@ void main() {
   test(
       'requests issued while a different-config re-initialization is rejected '
       'still succeed under the original config', () async {
-    // TESTING_REQUIREMENTS.md section 1 "Different Config Failure State": if the
-    // layer was protecting traffic with the original config it continues to do
+    // If the layer was protecting traffic with the original config it continues to do
     // so. A re-initialization attempt that is in flight - and about to be
     // rejected - must not become the future that _requireInitialized() awaits,
     // otherwise every concurrent request fails with that attempt's error even
@@ -218,7 +217,7 @@ void main() {
   test(
       'requests issued during a bypass to protected upgrade wait for it '
       'instead of going out unprotected', () async {
-    // TESTING_REQUIREMENTS.md section 1 "Empty Then Valid Configuration". Bypass
+    // Empty then valid configuration. Bypass
     // mode is "initialized but NOT protected", so _isInitialized is true there.
     // If the publish decision keys off _isInitialized alone, the upgrade attempt
     // is left unpublished, _requireInitialized() resolves instantly against the
@@ -265,8 +264,7 @@ void main() {
 
   test('a rejected re-initialization does not reset runtime configuration',
       () async {
-    // TESTING_REQUIREMENTS.md section 1 "Service-Layer State Only Updated On
-    // Success": no internal state change may survive a failed attempt. The
+    // No internal state change may survive a failed attempt. The
     // state reset must not run before the commit, or a failure landing between
     // the two would wipe the runtime configuration while _initialConfig still
     // named the previous config.
@@ -350,8 +348,7 @@ void main() {
     // config by the root isolate. Native ignores the empty config and stays
     // protected; the Dart layer must NOT commit bypass mode for this isolate,
     // otherwise its requests silently skip pinning and tokens while
-    // isApproovEnabled() reports true (TESTING_REQUIREMENTS.md section 1,
-    // "Empty Configuration after Valid Configuration").
+    // isApproovEnabled() reports true.
     fgHandler = (call) async {
       if (call.method == 'isApproovEnabled') return true;
       return null;
