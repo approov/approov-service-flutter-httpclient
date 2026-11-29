@@ -252,6 +252,12 @@ class ApproovService {
   // true once the use of the device clock for the server adjusted time has been logged at warning level
   static bool _serverTimeFallbackLogged = false;
 
+  // true once a missing install signature, a missing account signature, and a request left unsigned for
+  // want of any signature have been logged at a visible level, after which they are logged at debug level
+  static bool _installMissingLogged = false;
+  static bool _accountMissingLogged = false;
+  static bool _unsignedLogged = false;
+
   // cached host certificates obtaining from probing the relevant host domains
   static Map<String, List<Uint8List>?> _hostCertificates =
       Map<String, List<Uint8List>?>();
@@ -1581,6 +1587,9 @@ class ApproovService {
   @visibleForTesting
   static void resetMissingSignatureLogsForTesting() {
     _serverTimeFallbackLogged = false;
+    _installMissingLogged = false;
+    _accountMissingLogged = false;
+    _unsignedLogged = false;
   }
 
   /// Fetches a secure string with the given key. If newDef is not null then a
@@ -2498,11 +2507,30 @@ class ApproovService {
         final reasons = missing.entries
             .map((entry) => ": ${entry.key} signature ${entry.value}")
             .join();
-        Log.e("$TAG: Message signing: no signature produced, proceeding unsigned$reasons");
+        final line =
+            "$TAG: Message signing: no signature produced, proceeding unsigned$reasons";
+        if (_unsignedLogged) {
+          Log.d(line);
+        } else {
+          _unsignedLogged = true;
+          Log.e(line);
+        }
         return;
       }
       missing.forEach((signatureID, reason) {
-        Log.w("$TAG: Message signing: $signatureID signature $reason, signed without it");
+        final line =
+            "$TAG: Message signing: $signatureID signature $reason, signed without it";
+        final isInstall = (signatureID == 'install');
+        if (isInstall ? _installMissingLogged : _accountMissingLogged) {
+          Log.d(line);
+          return;
+        }
+        if (isInstall) {
+          _installMissingLogged = true;
+        } else {
+          _accountMissingLogged = true;
+        }
+        Log.w(line);
       });
 
       // each signature is a byte sequence member of the same Signature and Signature-Input dictionaries

@@ -485,6 +485,64 @@ void main() {
     });
   });
 
+  group('missing signature logs', () {
+    // answers the signing methods, failing those named
+    void answerSigning(Set<String> failing) {
+      nativeMethods = (MethodCall call) async {
+        if (failing.contains(call.method)) {
+          throw PlatformException(code: 'Approov.sign', message: 'no key');
+        }
+        if (call.method == 'getAccountMessageSignature') {
+          return base64Encode(utf8.encode('account-signature'));
+        }
+        return null;
+      };
+    }
+
+    // signs two requests with the install and account signatures
+    Future<void> sendTwice() async {
+      await initialize();
+      ApproovService.setLoggingLevel(ApproovLogLevel.TRACE);
+      addTearDown(
+          () => ApproovService.setLoggingLevel(ApproovLogLevel.WARNING));
+      ApproovService.enableMessageSigning(
+          defaultFactory:
+              _accountFactory().setUseInstallAndAccountMessageSigning());
+      await send();
+      await send();
+    }
+
+    test('a missing signature is a warning once per process', () async {
+      answerSigning({'getInstallMessageSignature'});
+      await sendTwice();
+      const line = 'Message signing: install signature unavailable: '
+          'PlatformException(Approov.sign, no key, null, null), signed without it';
+      expect(logged(Level.warning, line), hasLength(1));
+      expect(logged(Level.debug, line), hasLength(1));
+      expect(logged(Level.error, 'Message signing'), isEmpty);
+    });
+
+    test('an unsigned request is an error once per process', () async {
+      answerSigning(
+          {'getInstallMessageSignature', 'getAccountMessageSignature'});
+      await sendTwice();
+      const line =
+          'Message signing: no signature produced, proceeding unsigned: '
+          'install signature unavailable: ';
+      expect(logged(Level.error, line), hasLength(1));
+      expect(logged(Level.debug, line), hasLength(1));
+      expect(logged(Level.warning, 'Message signing'), isEmpty);
+    });
+
+    test('the reset hook makes the next log visible again', () async {
+      answerSigning({'getInstallMessageSignature'});
+      await sendTwice();
+      ApproovService.resetMissingSignatureLogsForTesting();
+      await send();
+      expect(logged(Level.warning, 'install signature'), hasLength(2));
+    });
+  });
+
   group('signing time', () {
     test('created and expires are taken from the server adjusted time',
         () async {
