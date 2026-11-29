@@ -247,6 +247,152 @@ void main() {
     ApproovService.resetInitStateForTesting();
   });
 
+  group('token and status headers', () {
+    setUp(() async {
+      await ApproovService.initialize('config');
+    });
+
+    test('SUCCESS adds the token and the trace ID', () async {
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'approov-token',
+        'TraceID': 'trace-1',
+      };
+      ApproovService.setApproovHeader('Authorization', 'Bearer ');
+
+      expect(await harness.send('https://api.example.com/path'), 200);
+
+      final request = harness.requests.single;
+      expect(request.header('Authorization'), 'Bearer approov-token');
+      expect(request.header('Approov-TraceID'), 'trace-1');
+    });
+
+    test('NO_APPROOV_SERVICE adds an empty token and the trace ID', () async {
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'NO_APPROOV_SERVICE',
+        'TraceID': 'trace-2',
+      };
+
+      expect(await harness.send('https://api.example.com/path'), 200);
+
+      final request = harness.requests.single;
+      expect(request.header('Approov-Token'), '');
+      expect(request.header('Approov-TraceID'), 'trace-2');
+    });
+
+    test('the status replaces an empty token when the flag is on', () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'NO_APPROOV_SERVICE'};
+      ApproovService.setUseApproovStatusIfNoToken(true);
+
+      expect(await harness.send('https://api.example.com/path'), 200);
+
+      expect(harness.requests.single.header('Approov-Token'),
+          'NO_APPROOV_SERVICE');
+    });
+
+    test('CLOSE_FAILURE proceeds on a network failure with the flag on',
+        () async {
+      for (final status in ['NO_NETWORK', 'POOR_NETWORK', 'MITM_DETECTED']) {
+        harness.tokenResults['*'] = {'TokenFetchStatus': status};
+        ApproovService.setUseApproovStatusIfNoToken(true);
+
+        expect(await harness.send('https://api.example.com/path'), 200,
+            reason: status);
+        expect(harness.requests.last.header('Approov-Token'), status);
+      }
+    });
+
+    test('CLOSE_FAILURE aborts a rejected request to an API domain', () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'REJECTED'};
+      ApproovService.setUseApproovStatusIfNoToken(true);
+
+      final failure = await harness
+          .send('https://api.example.com/path')
+          .then<Object?>((_) => null, onError: (Object err) => err);
+
+      expect(failure.runtimeType, ApproovException);
+      expect(harness.requests, isEmpty);
+    });
+
+    test('ALWAYS_PROCEED sends a failure with the prefix and an empty token',
+        () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'REJECTED'};
+      ApproovService.setServiceMutator(ApproovServiceMutator.ALWAYS_PROCEED);
+      ApproovService.setApproovHeader('Authorization', 'Bearer ');
+
+      expect(await harness.send('https://api.example.com/path'), 200);
+
+      // the wire drops the trailing space of the prefix
+      expect(harness.requests.single.header('Authorization'), 'Bearer');
+    });
+
+    test('UNKNOWN_URL and UNPROTECTED_URL get no Approov header', () async {
+      for (final status in ['UNKNOWN_URL', 'UNPROTECTED_URL']) {
+        harness.tokenResults['*'] = {
+          'TokenFetchStatus': status,
+          'TraceID': 'trace-3',
+        };
+
+        expect(await harness.send('https://api.example.com/path'), 200);
+
+        final request = harness.requests.last;
+        expect(request.header('Approov-Token'), isNull, reason: status);
+        expect(request.header('Approov-TraceID'), isNull, reason: status);
+      }
+    });
+
+    test('a failure for a host that is not an API domain is sent unchanged',
+        () async {
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'REJECTED',
+        'TraceID': 'trace-4',
+      };
+      harness.pins = {'api.example.com': <String>[]};
+
+      expect(await harness.send('https://other.example.com/path'), 200);
+
+      final request = harness.requests.single;
+      expect(request.header('Approov-Token'), isNull);
+      expect(request.header('Approov-TraceID'), isNull);
+    });
+
+    test('the API domain check ignores case and one trailing dot', () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'REJECTED'};
+      harness.pins = {'API.Example.COM.': <String>[], '*': <String>[]};
+
+      final failure = await harness
+          .send('https://api.example.com/path')
+          .then<Object?>((_) => null, onError: (Object err) => err);
+
+      expect(failure, isA<ApproovException>());
+      expect(harness.requests, isEmpty);
+    });
+
+    test('the managed trust roots key is not an API domain', () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'REJECTED'};
+      harness.pins = {'*': <String>[]};
+
+      expect(await harness.send('https://api.example.com/path'), 200);
+      expect(harness.requests.single.header('Approov-Token'), isNull);
+    });
+
+    test('an app mutator can still abort a request to another host',
+        () async {
+      harness.tokenResults['*'] = {'TokenFetchStatus': 'REJECTED'};
+      harness.pins = {'api.example.com': <String>[]};
+      final original = StateError('app abort');
+      ApproovService.setServiceMutator(
+          _ThrowingMutator(onTokenResult: original));
+
+      final failure = await harness
+          .send('https://other.example.com/path')
+          .then<Object?>((_) => null, onError: (Object err) => err);
+
+      expect((failure as ApproovException).error, same(original));
+      expect(harness.requests, isEmpty);
+    });
+  });
+
   group('mutator errors', () {
     test('a non-Approov error from a hook becomes an ApproovException',
         () async {

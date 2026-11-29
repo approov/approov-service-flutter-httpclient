@@ -316,11 +316,9 @@ void main() {
     expect(mutations.tokenHeaderKey, 'X-Approov-Token');
   });
 
-  test('NO_APPROOV_SERVICE omits the token header when the fallback is off',
+  test('NO_APPROOV_SERVICE sends an empty token header when the flag is off',
       () async {
-    // Empty token values must be omitted,
-    // never sent as an empty-valued header. Status evidence belongs behind
-    // setUseApproovStatusIfNoToken(true) instead.
+    // the empty token header is the evidence that Approov processing occurred
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
     ApproovService.setApproovHeader('Approov-Token', null);
@@ -332,13 +330,11 @@ void main() {
       mutations,
     );
 
-    expect(headers.containsKey('Approov-Token'), isFalse);
-    expect(mutations.tokenHeaderKey, isNull);
+    expect(headers['Approov-Token'], '');
+    expect(mutations.tokenHeaderKey, 'Approov-Token');
   });
 
-  test('NO_APPROOV_SERVICE never emits a prefix-only token header', () async {
-    // with a prefix configured and the fallback off, the header must still be absent rather than
-    // carrying a bare "Bearer " value.
+  test('NO_APPROOV_SERVICE sends the prefix with an empty token', () async {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
     ApproovService.setApproovHeader('Approov-Token', 'Bearer ');
@@ -349,8 +345,8 @@ void main() {
       mutations,
     );
 
-    expect(headers.containsKey('Approov-Token'), isFalse);
-    expect(mutations.tokenHeaderKey, isNull);
+    expect(headers['Approov-Token'], 'Bearer ');
+    expect(mutations.tokenHeaderKey, 'Approov-Token');
   });
 
   test('NO_APPROOV_SERVICE carries the status when the fallback is enabled', () async {
@@ -374,11 +370,7 @@ void main() {
     expect(mutations.traceIDHeaderKey, isNull);
   });
 
-  test('MITM_DETECTED injects the status only when a mutator allows it',
-      () async {
-    // The default mutator throws for MITM_DETECTED, so this header value is only
-    // ever reachable through a custom mutator that deliberately returns true.
-    // The injection path itself must remain intact for that case.
+  test('MITM_DETECTED sends the status only when the flag is on', () async {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
     ApproovService.setApproovHeader('Approov-Token', null);
@@ -388,8 +380,8 @@ void main() {
       _mitmDetectedFetchResult(),
       mutations,
     );
-    expect(headers.containsKey('Approov-Token'), isFalse,
-        reason: 'with the fallback off no header is emitted at all');
+    expect(headers['Approov-Token'], '',
+        reason: 'with the flag off the token header is empty');
 
     ApproovService.setUseApproovStatusIfNoToken(true);
     addTearDown(() => ApproovService.setUseApproovStatusIfNoToken(false));

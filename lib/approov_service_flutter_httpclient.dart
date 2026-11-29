@@ -388,24 +388,38 @@ class ApproovService {
     return false;
   }
 
-  /// Indicates if status fallback is allowed for token-header injection.
+  /// Normalizes a host as the pins are looked up, in lowercase with one trailing dot removed.
   ///
-  /// The network-related statuses are only reachable here through a custom
-  /// mutator that deliberately returns true for them; the default mutator
-  /// fails closed on all three.
+  /// @param host is the host to normalize
+  /// @return the normalized host
+  static String _normalizeHost(String host) {
+    final lower = host.toLowerCase();
+    return lower.endsWith(".") ? lower.substring(0, lower.length - 1) : lower;
+  }
+
+  /// Determines if a host is an Approov API domain, that is a key of the public-key-sha256 pin set other
+  /// than the "*" managed trust roots key, compared without regard to case and ignoring one trailing
+  /// dot. A pin set that cannot be read lists no host.
   ///
-  /// @param status is the token fetch status to evaluate
-  /// @return true if this status is allowed to be injected as fallback
-  static bool _isAllowedStatusFallback(ApproovTokenFetchStatus status) {
-    switch (status) {
-      case ApproovTokenFetchStatus.NO_NETWORK:
-      case ApproovTokenFetchStatus.POOR_NETWORK:
-      case ApproovTokenFetchStatus.MITM_DETECTED:
-      case ApproovTokenFetchStatus.NO_APPROOV_SERVICE:
-        return true;
-      default:
-        return false;
+  /// @param host is the request host
+  /// @return true if the host is a key of the pin set, false otherwise
+  static Future<bool> _isApproovApiHost(String host) async {
+    Map pins;
+    try {
+      pins = await getPins("public-key-sha256");
+    } catch (err) {
+      Log.e("$TAG: getPins failed: $err");
+      return false;
     }
+    final wanted = _normalizeHost(host);
+    for (final domain in pins.keys) {
+      if ((domain is String) &&
+          (domain != "*") &&
+          (_normalizeHost(domain) == wanted)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Logs a substitution that was skipped, leaving the placeholder in the outgoing
@@ -432,26 +446,6 @@ class ApproovService {
       Log.e("$message (a custom mutator allowed a status the default policy "
           "fails on)");
     }
-  }
-
-  /// Computes status fallback header value for token injection, if applicable.
-  ///
-  /// This is only used when:
-  /// - token fetch did not return a token
-  /// - `setUseApproovStatusIfNoToken(true)` is active
-  /// - fetch status is in the fallback allowlist
-  ///
-  /// @param fetchResult is the token fetch result for the current request
-  /// @return status enum string to inject in token header, or null if not allowed
-  static String? _statusFallbackHeaderValue(
-      ApproovTokenFetchResult fetchResult) {
-    if (!_useApproovStatusIfNoToken) return null;
-    if (fetchResult.token.isNotEmpty) return null;
-    final status = fetchResult.tokenFetchStatus;
-    if (_isAllowedStatusFallback(status)) {
-      return status.name;
-    }
-    return null;
   }
 
   /// Builds a request snapshot for mutator callbacks.
@@ -761,22 +755,15 @@ class ApproovService {
     _configEpoch++;
   }
 
-  /// Enables or disables status fallback in the configured token header when no token
-  /// is available.
+  /// Sets whether the Approov fetch status is used as the value of the token header when no token is
+  /// available. When the token fetch fails and the service mutator lets the request proceed, the token
+  /// header is sent with an empty token after any prefix by default. With this flag the token fetch
+  /// status name, such as "NO_NETWORK" or "REJECTED", is sent instead, which lets your backend API see
+  /// why a particular request carries no valid token. With this flag the default mutator also lets a
+  /// request proceed on the network failures NO_NETWORK, POOR_NETWORK and MITM_DETECTED.
   ///
-  /// When enabled, and a mutator allows interceptor token processing to continue, the
-  /// configured token header receives status enum values for allowlisted statuses:
-  /// `NO_APPROOV_SERVICE`, `NO_NETWORK`, `POOR_NETWORK`, `MITM_DETECTED`.
-  ///
-  /// The default mutator only continues for `NO_APPROOV_SERVICE`; the three
-  /// network-related statuses fail closed unless a custom mutator overrides
-  /// [ApproovServiceMutator.handleInterceptorFetchTokenResult]. This flag never
-  /// decides whether a request proceeds - it only controls backend visibility.
-  ///
-  /// When disabled, no token header is set at all if no token is available: an
-  /// empty-valued or prefix-only header is never sent.
-  ///
-  /// @param shouldUse is true to enable status fallback, false to disable
+  /// @param shouldUse is true if the fetch status should be used as the token header value when no
+  /// token is available
   static void setUseApproovStatusIfNoToken(bool shouldUse) {
     Log.d("$TAG: setUseApproovStatusIfNoToken $shouldUse");
     _useApproovStatusIfNoToken = shouldUse;
@@ -789,30 +776,45 @@ class ApproovService {
     return _useApproovStatusIfNoToken;
   }
 
+  /// Builds the value of the Approov token header from a token fetch result. If no token is available
+  /// and setUseApproovStatusIfNoToken is enabled then the fetch status name is used instead of the
+  /// empty token.
+  ///
+  /// @param prefix is the prefix to be placed before the token
+  /// @param fetchResult is the token fetch result
+  /// @return the value to set on the Approov token header
+  static String _buildTokenHeaderValue(
+      String prefix, ApproovTokenFetchResult fetchResult) {
+    if (fetchResult.token.isEmpty && _useApproovStatusIfNoToken) {
+      return prefix + fetchResult.tokenFetchStatus.name;
+    }
+    return prefix + fetchResult.token;
+  }
+
+  /// Adds the Approov token header, and the trace ID header if the SDK provides a trace ID, to a request
+  /// that proceeds with Approov headers. After a failed fetch the token header holds an empty token after
+  /// any prefix, or the status if setUseApproovStatusIfNoToken is enabled.
+  ///
+  /// @param setHeader sets a header on the request
+  /// @param fetchResult is the token fetch result
+  /// @param requestMutations records the headers that are set
   static void _applyTokenFetchResultHeaders(
     void Function(String name, String value) setHeader,
     ApproovTokenFetchResult fetchResult,
     ApproovRequestMutations requestMutations,
   ) {
-    final statusFallbackValue = _statusFallbackHeaderValue(fetchResult);
-    if (fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS &&
-        fetchResult.token.isNotEmpty) {
-      setHeader(_approovTokenHeader, _approovTokenPrefix + fetchResult.token);
-      requestMutations.setTokenHeaderKey(_approovTokenHeader);
-      final String? traceIDHeader = _approovTraceIDHeader;
-      final String traceID = fetchResult.traceID;
-      if ((traceIDHeader != null) && traceID.isNotEmpty) {
-        setHeader(traceIDHeader, traceID);
-        requestMutations.setTraceIDHeaderKey(traceIDHeader);
-      }
-    } else if (statusFallbackValue != null) {
-      // No token is available. The header is emitted only when
-      // setUseApproovStatusIfNoToken(true) is active, carrying the fetch status
-      // name so the backend has evidence that Approov processing ran. With the fallback
-      // disabled the header is omitted entirely rather than sent empty or
-      // prefix-only.
-      setHeader(_approovTokenHeader, _approovTokenPrefix + statusFallbackValue);
-      requestMutations.setTokenHeaderKey(_approovTokenHeader);
+    // the token header name and prefix are read together
+    final String tokenHeader = _approovTokenHeader;
+    final String tokenPrefix = _approovTokenPrefix;
+    setHeader(tokenHeader, _buildTokenHeaderValue(tokenPrefix, fetchResult));
+    requestMutations.setTokenHeaderKey(tokenHeader);
+
+    // the trace ID header is added whenever the SDK provides a trace ID
+    final String? traceIDHeader = _approovTraceIDHeader;
+    final String traceID = fetchResult.traceID;
+    if ((traceIDHeader != null) && traceID.isNotEmpty) {
+      setHeader(traceIDHeader, traceID);
+      requestMutations.setTraceIDHeaderKey(traceIDHeader);
     }
   }
 
@@ -1844,19 +1846,26 @@ class ApproovService {
       // into _invokeMutator.
       return _ApproovRequestPreparation(
         uri: uri,
+        appUri: uri,
         shouldProcessApproov: false,
         shouldApplyPinning: false,
         requestMutations: ApproovRequestMutations(),
+        mutator: _serviceMutator,
       );
     }
+
+    // the mutator in force now governs the whole request
+    final serviceMutator = _serviceMutator;
     final snapshot = _requestSnapshotFromUri(method, uri, const {});
     final shouldProcessApproov = await _invokeMutator(
         "handleInterceptorShouldProcessRequest",
         (mutator) => mutator.handleInterceptorShouldProcessRequest(snapshot),
+        mutator: serviceMutator,
         isRequestPath: true);
     final shouldApplyPinning = await _invokeMutator(
         "handlePinningShouldProcessRequest",
         (mutator) => mutator.handlePinningShouldProcessRequest(snapshot),
+        mutator: serviceMutator,
         isRequestPath: true);
 
     final requestMutations = ApproovRequestMutations();
@@ -1887,9 +1896,11 @@ class ApproovService {
 
     return _ApproovRequestPreparation(
       uri: effectiveUri,
+      appUri: uri,
       shouldProcessApproov: shouldProcessApproov,
       shouldApplyPinning: shouldApplyPinning,
       requestMutations: requestMutations,
+      mutator: serviceMutator,
     );
   }
 
@@ -1931,23 +1942,28 @@ class ApproovService {
     return _prepareRequestForApproov(method, uri);
   }
 
-  /// Adds Approov to the given request by adding the Approov token in a header. If a binding header has been specified
-  /// then this should be available. If it is not currently possible to fetch an Approov token (typically due to no or
-  /// poor network) then an ApproovNetworkException is thrown and a later retry should be made. Other failures will
-  /// result in an ApproovException. Note that if substitution headers have been setup then this method also examines
-  /// the headers and remaps them to the substituted value if they correspond to a secure string set in Approov. Note that
-  // in this  case it is possible for the method to fail with an ApproovRejectionException, which may provide additional
-  /// information about the reason for the rejection.
+  /// Adds Approov to the given request. An Approov token is fetched for the URL the app wrote and the
+  /// protection its status allows is applied: on a token-protected API (SUCCESS) the token and trace
+  /// headers, the secure strings and any message signature; and on a failure status the service mutator
+  /// lets proceed the token header with an empty token or the status and any trace header. A failure
+  /// for a host that is not an Approov API domain leaves the request untouched, unless the app's own
+  /// mutator aborts it.
   ///
   /// @param request is the HttpClientRequest to which Approov is being added
   /// @param pendingBodyBytes holds any buffered body bytes available before the request is sent, or null for streaming
-  /// @throws ApproovException if it is not possible to obtain an Approov token or perform required header substitutions
+  /// @param shouldProcessApproov is true if the request is to be processed
+  /// @param requestMutations records the changes made to the request
+  /// @param mutator is the service mutator the request was first processed with, or null for the current one
+  /// @param appUri is the URL the app wrote, before any query substitution, or null to use the request URL
+  /// @throws ApproovException if the request is to be aborted
   static Future<void> _updateRequest(
       HttpClientRequest request, Uint8List? pendingBodyBytes,
       {required bool shouldProcessApproov,
-      required ApproovRequestMutations requestMutations}) async {
-    await _requireInitialized();
+      required ApproovRequestMutations requestMutations,
+      ApproovServiceMutator? mutator,
+      Uri? appUri}) async {
     if (!shouldProcessApproov) return;
+    final serviceMutator = mutator ?? _serviceMutator;
 
     // update the data hash based on any token binding header that is present
     String? bindingHeader = _bindingHeader;
@@ -1956,17 +1972,18 @@ class ApproovService {
       if (headerValue != null) await setDataHashInToken(headerValue);
     }
 
-    // request an Approov token for the full request URL
+    // request an Approov token for the URL the app wrote
     final stopWatch = Stopwatch();
     stopWatch.start();
-    final Uri requestUri = request.uri;
+    final Uri requestUri = appUri ?? request.uri;
     final String host = requestUri.host;
     final String requestUrl = requestUri.toString();
     ApproovTokenFetchResult fetchResult = await _fetchApproovToken(requestUrl);
 
     // provide information about the obtained token or error (note "approov token -check" can
     // be used to check the validity of the token and if you use token annotations they
-    // will appear here to determine why a request is being rejected)
+    // will appear here to determine why a request is being rejected), only at debug level as the
+    // loggable token carries the device ID
     String isolate = _isRootIsolate ? "root" : "background";
     Log.d(
         "$TAG: $isolate updateRequest for $host: ${fetchResult.loggableToken}, ${stopWatch.elapsedMilliseconds}ms");
@@ -1979,37 +1996,71 @@ class ApproovService {
       Log.d("$TAG: $isolate updateRequest, dynamic configuration update");
     }
 
-    final continueProcessing = await _invokeMutator(
+    // the token fetch status decides the channel: SUCCESS is a token-protected API, UNPROTECTED_URL a
+    // secrets-only API, UNKNOWN_URL a host not added to Approov and every other status a failure
+    final status = fetchResult.tokenFetchStatus;
+    final bool tokenProtected = (status == ApproovTokenFetchStatus.SUCCESS);
+    final bool secretsOnly = (status == ApproovTokenFetchStatus.UNPROTECTED_URL);
+    final bool failure = !tokenProtected &&
+        !secretsOnly &&
+        (status != ApproovTokenFetchStatus.UNKNOWN_URL);
+    if (failure && !(await _isApproovApiHost(host))) {
+      // a failure status says nothing about the host, so a host that is not an Approov API domain is
+      // treated like UNKNOWN_URL and the request is sent untouched; the hook is still consulted so that
+      // an app's own mutator may abort it, while the standard decisions never do
+      try {
+        await _invokeMutator(
+            "handleInterceptorFetchTokenResult",
+            (mutator) =>
+                mutator.handleInterceptorFetchTokenResult(fetchResult, requestUrl),
+            mutator: serviceMutator,
+            isRequestPath: true);
+      } on ApproovException catch (err) {
+        if (!isApproovStandardDecision(err)) rethrow;
+        Log.d("$TAG: handleInterceptorFetchTokenResult: abort ignored for $host, "
+            "not an Approov API domain");
+      }
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}, not an Approov API domain, "
+          "proceeding untouched");
+      return;
+    }
+    final bool proceedWithHeaders = await _invokeMutator(
         "handleInterceptorFetchTokenResult",
         (mutator) =>
             mutator.handleInterceptorFetchTokenResult(fetchResult, requestUrl),
+        mutator: serviceMutator,
         isRequestPath: true);
-    if (!continueProcessing) {
-      await _invokeMutator(
-          "handleInterceptorProcessedRequest",
-          (mutator) =>
-              mutator.handleInterceptorProcessedRequest(request, requestMutations),
-          isRequestPath: true);
+    if (!tokenProtected && !failure) {
+      // a host not added to Approov, or a secrets-only API, has no Approov headers added
       return;
     }
+    if (failure && !proceedWithHeaders) {
+      // the mutator decided to send the request untouched on a failure status
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}, proceeding with no Approov header");
+      return;
+    }
+    if (failure) {
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}, " +
+          (_useApproovStatusIfNoToken
+              ? "proceeding with the status in the token header"
+              : "proceeding with an empty token header"));
+    }
 
-    final statusFallbackValue = _statusFallbackHeaderValue(fetchResult);
-    _applyTokenFetchResultHeaders(
-      (name, value) =>
-          request.headers.set(name, value, preserveHeaderCase: true),
-      fetchResult,
-      requestMutations,
-    );
-    if (statusFallbackValue != null &&
-        requestMutations.tokenHeaderKey != null) {
-      Log.d(
-          "$TAG: $isolate updateRequest no Approov token for $host, "
-          "${requestMutations.tokenHeaderKey} set to fetch status $statusFallbackValue");
+    // add the token and trace headers on any request the mutator lets proceed with them
+    if (proceedWithHeaders) {
+      _applyTokenFetchResultHeaders(
+        (name, value) =>
+            request.headers.set(name, value, preserveHeaderCase: true),
+        fetchResult,
+        requestMutations,
+      );
     }
 
     // we now deal with any header substitutions, which may require further fetches but these
     // should be using cached results
-    for (MapEntry entry in _substitutionHeaders.entries) {
+    for (MapEntry entry
+        in (tokenProtected ? _substitutionHeaders : const <String, String>{})
+            .entries) {
       String header = entry.key;
       String prefix = entry.value;
       String? value = request.headers.value(header);
@@ -2070,6 +2121,7 @@ class ApproovService {
             "handleInterceptorHeaderSubstitutionResult",
             (mutator) => mutator.handleInterceptorHeaderSubstitutionResult(
                 secureStringFetchResult, header),
+            mutator: serviceMutator,
             isRequestPath: true);
         final secureString = secureStringFetchResult.secureString;
         if (shouldSubstitute &&
@@ -2117,6 +2169,7 @@ class ApproovService {
         "handleInterceptorProcessedRequest",
         (mutator) =>
             mutator.handleInterceptorProcessedRequest(request, requestMutations),
+        mutator: serviceMutator,
         isRequestPath: true);
   }
 
@@ -2613,18 +2666,28 @@ class _ApproovRequestPreparation {
   /// Creates a request-preparation payload for open/openUrl processing.
   ///
   /// @param uri is the URI to use when opening the request
+  /// @param appUri is the URI the app wrote, before any substitution
   /// @param shouldProcessApproov indicates if request mutation should execute
   /// @param shouldApplyPinning indicates if pinning setup should execute
   /// @param requestMutations tracks pre-request mutations already applied
+  /// @param mutator is the service mutator that governs the request
   _ApproovRequestPreparation({
     required this.uri,
+    required this.appUri,
     required this.shouldProcessApproov,
     required this.shouldApplyPinning,
     required this.requestMutations,
+    required this.mutator,
   });
 
   /// Effective URI after any pre-open substitutions.
   final Uri uri;
+
+  /// URI the app wrote, before any substitution.
+  final Uri appUri;
+
+  /// Service mutator that governs the request.
+  final ApproovServiceMutator mutator;
 
   /// True when interceptor mutation should execute on the request.
   final bool shouldProcessApproov;
@@ -2738,6 +2801,12 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // changes applied before and during request mutation.
   final ApproovRequestMutations _requestMutations;
 
+  // the service mutator that governs the request
+  final ApproovServiceMutator _mutator;
+
+  // the URL the app wrote, before any query substitution
+  final Uri _appUri;
+
   // list of write operations (that update the body of the request) which have been delayed until there
   // is a possibility of updating the headers in the request with Approov
   List<_PendingWriteOp> _pendingWriteOps = <_PendingWriteOp>[];
@@ -2754,12 +2823,18 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // @param request is the HttpClientRequest to be delegated to
   // @param shouldProcessApproov indicates if this request should be mutated by Approov
   // @param requestMutations tracks all request mutations for callback reporting
+  // @param mutator is the service mutator that governs the request
+  // @param appUri is the URL the app wrote, before any query substitution
   _ApproovHttpClientRequest(
     HttpClientRequest request, {
     required bool shouldProcessApproov,
     required ApproovRequestMutations requestMutations,
+    required ApproovServiceMutator mutator,
+    required Uri appUri,
   })  : _shouldProcessApproov = shouldProcessApproov,
-        _requestMutations = requestMutations {
+        _requestMutations = requestMutations,
+        _mutator = mutator,
+        _appUri = appUri {
     _delegateRequest = request;
   }
 
@@ -2777,6 +2852,8 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
           pendingBodyBytes,
           shouldProcessApproov: _shouldProcessApproov,
           requestMutations: _requestMutations,
+          mutator: _mutator,
+          appUri: _appUri,
         );
       } catch (err, stackTrace) {
         final ApproovException failure = (err is ApproovException)
@@ -3369,6 +3446,8 @@ class ApproovHttpClient implements HttpClient {
         request,
         shouldProcessApproov: preparation.shouldProcessApproov,
         requestMutations: preparation.requestMutations,
+        mutator: preparation.mutator,
+        appUri: preparation.appUri,
       );
     });
   }
@@ -3387,6 +3466,8 @@ class ApproovHttpClient implements HttpClient {
         request,
         shouldProcessApproov: preparation.shouldProcessApproov,
         requestMutations: preparation.requestMutations,
+        mutator: preparation.mutator,
+        appUri: preparation.appUri,
       );
     });
   }
