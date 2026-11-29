@@ -513,10 +513,15 @@ static BOOL ApproovHttpClientIsEnabled(void) {
         result([NSNumber numberWithInt:_configEpoch]);
     } else if ([@"getDeviceID" isEqualToString:call.method]) {
         result([Approov getDeviceID]);
+    } else if ([@"getServerAdjustedCurrentTimeMS" isEqualToString:call.method]) {
+        result(@([Approov getServerAdjustedCurrentTimeMS]));
     } else if ([@"getPins" isEqualToString:call.method]) {
         result([Approov getPins:call.arguments[@"pinType"]]);
     } else if ([@"setDataHashInToken" isEqualToString:call.method]) {
         [Approov setDataHashInToken:call.arguments[@"data"]];
+        result(nil);
+    } else if ([@"setInstallAttrsInToken" isEqualToString:call.method]) {
+        [Approov setInstallAttrsInToken:call.arguments[@"attrs"]];
         result(nil);
     } else if ([@"setDevKey" isEqualToString:call.method]) {
         [Approov setDevKey:call.arguments[@"devKey"]];
