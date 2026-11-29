@@ -543,6 +543,24 @@ void main() {
     });
   });
 
+  group('signing order', () {
+    test('the signature covers changes of the processed-request hook',
+        () async {
+      nativeMethods = (MethodCall call) async =>
+          (call.method == 'getAccountMessageSignature')
+              ? base64Encode(utf8.encode('account-signature'))
+              : null;
+      await ApproovService.initialize('test-config');
+      ApproovService.setServiceMutator(_AddHeaderMutator());
+      ApproovService.enableMessageSigning(
+          defaultFactory: _accountFactory().addOptionalHeaders(['X-Added']));
+      final headers = await send();
+      expect(headers['x-added'], ['added']);
+      expect(headers['signature-input'],
+          ['account=("@method" "x-added");alg="hmac-sha256"']);
+    });
+  });
+
   group('signing time', () {
     test('created and expires are taken from the server adjusted time',
         () async {
@@ -611,6 +629,15 @@ class _NoAlgFactory extends SignatureParametersFactory {
   @override
   SignatureParameters build(ApproovSigningContext context) {
     return SignatureParameters()..addComponentIdentifier('@method');
+  }
+}
+
+// _AddHeaderMutator adds a header in the processed-request hook, without pinning
+class _AddHeaderMutator extends _NoPinningMutator {
+  @override
+  void handleInterceptorProcessedRequest(
+      dynamic request, ApproovRequestMutations changes) {
+    (request as HttpClientRequest).headers.set('X-Added', 'added');
   }
 }
 

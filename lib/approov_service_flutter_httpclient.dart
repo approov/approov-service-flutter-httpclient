@@ -2280,29 +2280,31 @@ class ApproovService {
       }
     }
 
-    // Message signing needs the artifacts the token fetch delivers, and both of them
-    // come from the token itself: install signing is verified against the public key
-    // carried in the Approov token, and account signing uses the `mskid` claim inside
-    // it. A SUCCESS with an empty token therefore has neither, so signing headers
-    // would be unverifiable by any backend (sign only when the required artifacts exist). Skipping is
-    // the fail-open outcome the layer already applies elsewhere in the signing flow.
-    if (_messageSigning != null &&
-        fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS) {
-      if (fetchResult.token.isEmpty) {
-        Log.d("$TAG: message signing skipped, the token fetch succeeded without a "
-            "token so neither the install public key nor the account mskid is available");
-      } else {
-        await _applyMessageSigning(
-            request, pendingBodyBytes, _messageSigning!, requestMutations);
-      }
-    }
-
+    // the request is signed after the processed-request hook, so that the signature covers its changes
     await _invokeMutator(
         "handleInterceptorProcessedRequest",
         (mutator) =>
             mutator.handleInterceptorProcessedRequest(request, requestMutations),
         mutator: serviceMutator,
         isRequestPath: true);
+
+    // Message signing needs the artifacts the token fetch delivers, and both of them
+    // come from the token itself: install signing is verified against the public key
+    // carried in the Approov token, and account signing uses the `mskid` claim inside
+    // it. A SUCCESS with an empty token therefore has neither, so signing headers
+    // would be unverifiable by any backend (sign only when the required artifacts exist). Skipping is
+    // the fail-open outcome the layer already applies elsewhere in the signing flow.
+    final messageSigning = _messageSigning;
+    if ((messageSigning != null) &&
+        (fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS)) {
+      if (fetchResult.token.isEmpty) {
+        Log.d("$TAG: message signing skipped, the token fetch succeeded without a "
+            "token so neither the install public key nor the account mskid is available");
+      } else {
+        await _applyMessageSigning(
+            request, pendingBodyBytes, messageSigning, requestMutations);
+      }
+    }
   }
 
   /// Fetches the token for a request, bound to the value of the token binding header if the request
