@@ -139,6 +139,8 @@ Message signing adds HTTP message signatures (RFC 9421) to each request that car
 ApproovService.setServiceMutator(ApproovDefaultMessageSigning.combined());
 ```
 
+Your backend can check the install signature only if the Approov token carries the install public key. Turn that on for your account with `approov policy -setInstallPubKey on` (see [installation message signing](https://docs.approov.io/operations/message-signing/installation/)).
+
 See [message signing](ADVANCED.md#message-signing).
 
 ## CHECKING IT WORKS
