@@ -1,4 +1,4 @@
-## [3.7.0] - YYYY-MM-DD
+## [3.7.0] - 2026-11-29
 
 Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](README.md#upgrading-from-35x).
 
