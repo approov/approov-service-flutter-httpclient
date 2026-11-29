@@ -633,6 +633,52 @@ void main() {
       expect(harness.calls, isEmpty);
     });
 
+    test('a request made while initialize leaves bypass mode waits for it',
+        () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(_Harness.fgChannel, (call) async {
+        if (call.method == 'isApproovEnabled') return false;
+        return harness._handleFg(call);
+      });
+      await ApproovService.initialize('');
+      expect(await ApproovService.isApproovProtectionEnabled(), isFalse);
+
+      final client = harness.client();
+      final initialization = ApproovService.initialize('config');
+      final status =
+          await harness.send('https://api.example.com/path', using: client);
+      await initialization;
+      client.close();
+
+      expect(status, 200);
+      expect(harness.requests.single.header('Approov-Token'), 'approov-token');
+    });
+
+    test('forced pins do not block a host that is not an API domain',
+        () async {
+      await ApproovService.initialize('config');
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'NO_NETWORK',
+        'IsForceApplyPins': true,
+      };
+
+      expect(await harness.send('https://other.example.org/path'), 200);
+      expect(harness.requests.single.header('Approov-Token'), isNull);
+    });
+
+    test('forced pins still block an API domain', () async {
+      await ApproovService.initialize('config');
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'NO_NETWORK',
+        'IsForceApplyPins': true,
+      };
+
+      await expectLater(
+          harness.send('https://api.example.com/path'), throwsA(anything));
+      expect(harness.requests, isEmpty);
+    });
+
     test('a rejected second initialize leaves requests protected', () async {
       await ApproovService.initialize('config');
       harness.rejectedConfig = 'other-config';

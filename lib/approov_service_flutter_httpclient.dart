@@ -574,6 +574,31 @@ class ApproovService {
   /// @param comment is an optional comment used during initialization or null if not required
   /// @throws ApproovException if the initialization is rejected by the native SDK
   static Future<void> initialize(String config, [String? comment]) async {
+    // An upgrade out of bypass mode gates requests from the moment it is called. A request made before
+    // the previous initialization has been awaited would otherwise find bypass mode still in force and
+    // go out without Approov protection.
+    if (_isInitialized && !_isApproovActive && config.isNotEmpty) {
+      final previousInitialization = _futureInitialization;
+      final upgrade = () async {
+        try {
+          await previousInitialization;
+        } catch (_) {
+          // a failed previous attempt does not block this one
+        }
+        await _initializeAsync(config, comment);
+      }();
+      _futureInitialization = upgrade;
+      try {
+        await upgrade;
+      } catch (_) {
+        // bypass mode stays in force, so restore a resolved future unless a newer attempt replaced it
+        if (_isInitialized && identical(_futureInitialization, upgrade)) {
+          _futureInitialization = Future<void>.value();
+        }
+        rethrow;
+      }
+      return;
+    }
     if (_futureInitialization != null) {
       // ensure we wait in case initialize has been called previously - a failure
       // in that previous attempt must not block this one: it is either a retry
@@ -596,7 +621,7 @@ class ApproovService {
     // stale bypass future, and every request issued during the upgrade would go
     // out with no token and no Approov pinning because _isApproovActive is still
     // false. An upgrade from an empty configuration to a valid one must gate
-    // traffic until it resolves.
+    // traffic until it resolves, which the bypass branch above does from the call.
     final bool alreadyProtected = _isInitialized && _isApproovActive;
     final attemptedInitialization = _initializeAsync(config, comment);
     if (!alreadyProtected) {
@@ -3882,10 +3907,21 @@ class ApproovHttpClient implements HttpClient {
         // once a connection is made it might not be dropped until the app is executed so there is no possibility
         // to retry and get the pins without restarting the app. We just return the no connection client
         // in this case.
+        // A host that the pins show is not an Approov API domain is not blocked. Only an API domain, or
+        // any host while no pins are known at all, gets the no connection client.
         if (fetchResult.isForceApplyPins) {
-          Log.d(
-              "$TAG: $isolate force apply pins asserted so forcing no connection");
-          return null;
+          allPins = await ApproovService.getPins("public-key-sha256");
+          final normalizedHost = ApproovService._normalizeHost(url.host);
+          final apiDomains = allPins.keys
+              .whereType<String>()
+              .where((domain) => domain != "*")
+              .map(ApproovService._normalizeHost)
+              .toSet();
+          if (apiDomains.isEmpty || apiDomains.contains(normalizedHost)) {
+            Log.d(
+                "$TAG: $isolate force apply pins asserted so forcing no connection");
+            return null;
+          }
         }
       }
     }
