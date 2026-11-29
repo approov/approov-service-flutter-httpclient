@@ -1,3 +1,59 @@
+## [3.7.0] - YYYY-MM-DD
+
+Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](README.md#upgrading-from-35x).
+
+### Changed
+- The package uses Approov SDK 3.7.0 on Android and iOS, where 3.5.8 used 3.5.3. A CocoaPods app adds the SDK pod from GitHub to its `Podfile`. See the [README](README.md#ios).
+- The minimum versions are Android API level 23 and iOS 12.0.
+- **Breaking:** `ApproovLogLevel` has the new values `INFO` and `DEBUG`. A `switch` over all values must handle them.
+- **Breaking:** An `ApproovException` that your own mutator hook throws while the package processes a request reaches your app as an `ApproovException` that names the hook. Your exception is in its `error`. The exceptions of the standard decisions keep their types.
+- An error from the Approov SDK or a mutator hook while the package processes a request fails the request with an `ApproovException`.
+- `NO_APPROOV_SERVICE` sends the token header with an empty token after any prefix, and the trace header when the SDK gives a trace ID.
+- `setUseApproovStatusIfNoToken(true)` puts the status name in the token header. Under `CLOSE_FAILURE` it also lets `NO_NETWORK`, `POOR_NETWORK` and `MITM_DETECTED` go ahead.
+- A failed token fetch only affects requests to your Approov API domains. Requests to other hosts are sent unchanged.
+- A failed secure string fetch no longer fails the request. The status name replaces the key, such as `X-Api-Key: REJECTED`. `UNKNOWN_KEY` and an empty secure string leave the value as your app wrote it. See [secure strings](ADVANCED.md#secure-strings).
+- Secure strings are substituted only over `https`. Each occurrence of a query parameter is substituted, and the rest of the query keeps its encoding. `substituteQueryParam` uses the same rules, without the `https` check.
+- A request sent before `initialize` goes out without Approov protection. 3.5.8 threw an exception. A request sent while `initialize` runs waits for it.
+- `getLastARC()` makes no token fetch. It returns the ARC of the last fetch, or `""`.
+- The package adds no Approov token, secure strings or signature to a WebSocket upgrade request. Pinning still applies.
+- Logged URLs and exception messages leave out the user info, query and fragment.
+- Message signatures take `created` and `expires` from `getServerAdjustedCurrentTimeMS()`.
+- A request can carry the install and the account signature, as the members `install` and `account` of the `Signature` and `Signature-Input` headers. A signature that cannot be produced is left out.
+- A missing install or account signature is logged as a warning once per isolate, and a request sent unsigned as an error once per isolate. Later ones are logged at debug level.
+- An install signature that is not canonical DER is left out of the request.
+- Message signing runs after `handleInterceptorProcessedRequest`, so the signatures cover its changes.
+- `@target-uri` has no fragment, `@authority` puts an IPv6 host in brackets, and `@query` starts with `?`.
+- Host factory keys match without regard to case.
+- The `Signature-Base-Digest` debug header is a dictionary with a member for each signature.
+
+### Added
+- `ApproovServiceMutator.CLOSE_FAILURE`, the default, and `ApproovServiceMutator.ALWAYS_PROCEED`, which never fails a request because of its token fetch. See [what happens by default](ADVANCED.md#what-happens-by-default).
+- `ApproovDefaultMessageSigning`, a service mutator that signs requests, with `combined([decisions])`, `setDefaultFactory` and `putHostFactory`. See [message signing](ADVANCED.md#message-signing).
+- `SignatureParametersFactory.setUseInstallAndAccountMessageSigning()`, `setAddApproovTraceIDHeader(bool)` and `getAlgs()`.
+- `ApproovService.getServerAdjustedCurrentTimeMS()`, the current time adjusted to the clock of the Approov servers.
+- `ApproovService.setInstallAttributes(String)`.
+- The names that all Approov packages use: `setTokenHeader`, `getTokenHeader`, `getTokenPrefix`, `setTraceIDHeader`, `getTraceIDHeader`, `isApproovServiceEnabled` and `isApproovProtectionEnabled`.
+- `ApproovLogLevel.INFO` and `ApproovLogLevel.DEBUG`. The default stays `WARNING`. The loggable token is logged at `DEBUG` only.
+- `ApproovException.error`, the error that caused the exception.
+
+### Deprecated
+- `setApproovHeader`, `setApproovTraceIDHeader` and `getApproovTraceIDHeader`. Use `setTokenHeader`, `setTraceIDHeader` and `getTraceIDHeader`.
+- `getMessageSignature`. Use `getAccountMessageSignature`.
+- `ApproovLogLevel.TRACE`. Use `DEBUG`, which does the same.
+
+### Removed
+- **Breaking:** `setProceedOnNetworkFail` and `ApproovTokenFetchResult.proceedOnNetworkFail`. Use `ApproovServiceMutator.ALWAYS_PROCEED` or `setUseApproovStatusIfNoToken(true)`.
+- **Breaking:** `prefetch()`. The SDK does the prefetch itself.
+- **Breaking:** `setApproovInterceptorExtensions` and `getApproovInterceptorExtensions`. Use `setServiceMutator` and `getServiceMutator`.
+
+### Fixed
+- The package substitutes secure strings for APIs added with `approov api -add <domain> -noApproovToken`.
+- Each request's token is bound to the binding header value of that request.
+- Pins match a host without regard to case and a trailing dot.
+- `http://` requests, and requests to hosts that you did not add to Approov, are no longer probed or blocked by pinning.
+- A factory whose parameters set no algorithm signs with the algorithms of the factory. An algorithm set in the base parameters is kept.
+- On iOS, an SDK exception when `initialize` reports the package version is logged and does not stop the app.
+
 ## [3.5.8] - (21-August-2026)
 
 > **Upgrade notes:**
