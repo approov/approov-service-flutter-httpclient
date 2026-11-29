@@ -1268,7 +1268,6 @@ ApproovTokenFetchResult _successfulFetchResult({required String traceID}) {
     loggableToken: 'trace-loggable',
     traceID: traceID,
     requestURL: 'https://api.example.com',
-    proceedOnNetworkFail: false,
     useApproovStatusIfNoToken: false,
   );
 }
@@ -1286,8 +1285,6 @@ ApproovTokenFetchResult _mitmDetectedFetchResult() {
     loggableToken: '',
     traceID: '',
     requestURL: 'https://api.example.com',
-    // ignore: deprecated_member_use_from_same_package
-    proceedOnNetworkFail: false,
     useApproovStatusIfNoToken: false,
   );
 }
@@ -1305,8 +1302,6 @@ ApproovTokenFetchResult _noApproovServiceFetchResult() {
     loggableToken: '',
     traceID: '',
     requestURL: 'https://api.example.com',
-    // ignore: deprecated_member_use_from_same_package
-    proceedOnNetworkFail: false,
     useApproovStatusIfNoToken: false,
   );
 }

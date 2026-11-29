@@ -442,7 +442,6 @@ void main() {
     ApproovService.setApproovHeader('Custom-Approov', 'Bearer ');
     ApproovService.setApproovTraceIDHeader(null);
     ApproovService.setUseApproovStatusIfNoToken(true);
-    ApproovService.setProceedOnNetworkFail(true);
     ApproovService.setBindingHeader('Authorization');
     ApproovService.addSubstitutionHeader('X-Secret', null);
     ApproovService.addSubstitutionQueryParam('apiKey');
@@ -464,7 +463,6 @@ void main() {
       'approovTokenHeader': 'Approov-Token',
       'approovTraceIDHeader': 'Approov-TraceID',
       'approovTokenPrefix': '',
-      'proceedOnNetworkFail': false,
       'useApproovStatusIfNoToken': false,
       'bindingHeader': null,
       'substitutionHeaders': <String, String>{},
@@ -488,7 +486,6 @@ void main() {
         loggableToken: '',
         traceID: 'trace',
         requestURL: 'https://example.com',
-        proceedOnNetworkFail: false,
         useApproovStatusIfNoToken: false,
       ),
       ApproovRequestMutations(),
@@ -933,38 +930,6 @@ void main() {
       expect(bgCalls, isEmpty);
     });
 
-    test('prefetch() is obsolete and never attempts a platform-channel call',
-        () async {
-      // prefetch() is now unconditionally a no-op (matching the rest of the
-      // Approov service layer family, e.g. approov-service-retrofit and
-      // approov-service-urlsession) - this is no longer bypass-mode-specific
-      // behavior, so this test only needs to cover the empty-config case;
-      // the equivalent real-config case is covered below.
-      final fgCalls = <MethodCall>[];
-      final bgCalls = <MethodCall>[];
-      fgHandler = (call) async {
-        fgCalls.add(call);
-        return null;
-      };
-      bgHandler = (call) async {
-        bgCalls.add(call);
-        return null;
-      };
-
-      await ApproovService.initialize('', 'test-prefetch');
-      fgCalls.clear();
-      bgCalls.clear();
-
-      // ignore: deprecated_member_use_from_same_package
-      ApproovService.prefetch();
-      await Future<void>.delayed(Duration.zero);
-
-      expect(fgCalls, isEmpty,
-          reason: 'prefetch() is obsolete and must never reach the '
-              'platform channel');
-      expect(bgCalls, isEmpty);
-    });
-
     test(
         'getLastARC() already degrades to "" in bypass mode (no new guard needed)',
         () async {
@@ -1093,7 +1058,7 @@ void main() {
   group('Task 9 fix: protected-mode counter-tests (C1 regression)', () {
     // These are the counter-tests C2 identified as missing: every guard
     // added for Task 9 was only ever exercised in bypass mode, which is
-    // exactly how the C1 regression (fetchToken()/prefetch() misfiring in
+    // exactly how the C1 regression (fetchToken() misfiring in
     // PROTECTED mode) shipped undetected. Each test here initializes with a
     // REAL config and confirms the guarded method still actually reaches
     // the platform channel, rather than incorrectly short-circuiting as if
@@ -1123,7 +1088,7 @@ void main() {
       // this test only needs to confirm the call reaches the platform
       // channel rather than being rejected as if in bypass mode, so it is
       // fired and the event loop is pumped, matching the style of the
-      // fire-and-forget prefetch() tests elsewhere in this file.
+      // fire-and-forget tests elsewhere in this file.
       unawaited(ApproovService.fetchToken('https://example.com/api')
           .catchError((_) => ''));
       await Future<void>.delayed(Duration.zero);
@@ -1139,43 +1104,12 @@ void main() {
       );
     });
 
-    test('prefetch() remains a no-op even with a real config initialization',
-        () async {
-      // Confirms prefetch()'s obsolescence is unconditional - not merely a
-      // bypass-mode guard that could regress into a C1-style "only checked
-      // in one mode" bug. A real, valid configuration must not cause it to
-      // start reaching for the platform channel again.
-      final fgCalls = <MethodCall>[];
-      final bgCalls = <MethodCall>[];
-      fgHandler = (call) async {
-        fgCalls.add(call);
-        return null;
-      };
-      bgHandler = (call) async {
-        bgCalls.add(call);
-        return null;
-      };
-
-      await ApproovService.initialize(
-          'real-config', 'test-prefetch-protected');
-      fgCalls.clear();
-      bgCalls.clear();
-
-      // ignore: deprecated_member_use_from_same_package
-      ApproovService.prefetch();
-      await Future<void>.delayed(Duration.zero);
-
-      expect(fgCalls, isEmpty,
-          reason: 'prefetch() is obsolete and must never reach the '
-              'platform channel, in bypass mode or protected mode');
-      expect(bgCalls, isEmpty);
-    });
   });
 
   group('Task 9b: protected-mode counter-tests for remaining bypass guards',
       () {
-    // These cover the remaining Task 9 guards that, like fetchToken() and
-    // prefetch() before the tests above were added, were only ever
+    // These cover the remaining Task 9 guards that, like fetchToken()
+    // before the tests above were added, were only ever
     // exercised in bypass mode - exactly how the C1 regression shipped
     // undetected. Each test here initializes with a REAL config and
     // confirms the guarded method still actually reaches the platform
@@ -1205,7 +1139,7 @@ void main() {
       // precheck() waits on a Completer that only a genuine platform
       // "response" callback would resolve, which this simple mock never
       // sends (the root-isolate path taken in this test environment - see
-      // the fetchToken()/prefetch() tests above), so it must not be awaited
+      // the fetchToken() tests above), so it must not be awaited
       // to completion here; only that it reaches the platform channel
       // rather than being rejected as if in bypass mode matters.
       unawaited(ApproovService.precheck().catchError((_) {}));

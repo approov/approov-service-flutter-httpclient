@@ -204,9 +204,6 @@ class ApproovService {
   // shows if this is the root or a background isolate
   static bool _isRootIsolate = false;
 
-  // true if the interceptor should proceed on network failures and not add an Approov token
-  static bool _proceedOnNetworkFail = false;
-
   // true if network-related token fetch failures should be injected in the configured
   // token header as status enum values when no token is available.
   static bool _useApproovStatusIfNoToken = false;
@@ -733,7 +730,6 @@ class ApproovService {
     _approovTokenHeader = APPROOV_HEADER;
     _approovTraceIDHeader = APPROOV_TRACE_ID_HEADER;
     _approovTokenPrefix = APPROOV_TOKEN_PREFIX;
-    _proceedOnNetworkFail = false;
     _useApproovStatusIfNoToken = false;
     _bindingHeader = null;
     _substitutionHeaders = {};
@@ -744,31 +740,6 @@ class ApproovService {
     _installMessageSigningAvailable = true;
     _hostCertificates = Map<String, List<Uint8List>?>();
     _configEpoch++;
-  }
-
-  /// **Obsolete no-op.** Retained so existing code keeps compiling; the value is
-  /// ignored and network-failure behaviour is decided entirely by the service
-  /// mutator.
-  ///
-  /// The flag was the wrong mechanism. It was a single global switch over every
-  /// status the SDK can report on a network failure, so it could not distinguish
-  /// "no network" from `MITM_DETECTED` - and proceeding on the latter means
-  /// continuing after the SDK has detected interception, and possibly before any
-  /// dynamic pins have been received. A mutator can express the intended policy
-  /// per status instead, which is now the supported route: override
-  /// [ApproovServiceMutator.handleInterceptorFetchTokenResult] (and the
-  /// substitution handlers) and install it with
-  /// [ApproovService.setServiceMutator].
-  ///
-  /// `approov-service-okhttp` obsoleted the same setter for the same reason; this
-  /// aligns the two layers.
-  ///
-  /// @param proceed ignored
-  @Deprecated('Obsolete no-op: install a custom ApproovServiceMutator instead. '
-      'Network-failure policy is decided per status by the mutator.')
-  static void setProceedOnNetworkFail(bool proceed) {
-    Log.d("$TAG: setProceedOnNetworkFail $proceed ignored, this setter is an "
-        "obsolete no-op - install a custom ApproovServiceMutator instead");
   }
 
   /// Enables or disables status fallback in the configured token header when no token
@@ -952,7 +923,6 @@ class ApproovService {
         'approovTokenHeader': _approovTokenHeader,
         'approovTraceIDHeader': _approovTraceIDHeader,
         'approovTokenPrefix': _approovTokenPrefix,
-        'proceedOnNetworkFail': _proceedOnNetworkFail,
         'useApproovStatusIfNoToken': _useApproovStatusIfNoToken,
         'bindingHeader': _bindingHeader,
         'substitutionHeaders': Map<String, String>.of(_substitutionHeaders),
@@ -989,30 +959,6 @@ class ApproovService {
   /// @return the active mutator implementation
   static ApproovServiceMutator getServiceMutator() {
     return _serviceMutator;
-  }
-
-  /// Sets interceptor extensions via the legacy API alias.
-  ///
-  /// This method is retained for compatibility and delegates to
-  /// [setServiceMutator].
-  ///
-  /// @param mutator is the mutator implementation, or null to reset to default
-  /// @deprecated Use [setServiceMutator] instead.
-  @Deprecated('Use setServiceMutator instead')
-  static void setApproovInterceptorExtensions(ApproovServiceMutator? mutator) {
-    setServiceMutator(mutator);
-  }
-
-  /// Gets interceptor extensions via the legacy API alias.
-  ///
-  /// This method is retained for compatibility and delegates to
-  /// [getServiceMutator].
-  ///
-  /// @return the active mutator implementation
-  /// @deprecated Use [getServiceMutator] instead.
-  @Deprecated('Use getServiceMutator instead')
-  static ApproovServiceMutator getApproovInterceptorExtensions() {
-    return getServiceMutator();
   }
 
   /// Adds the name of a header which should be subject to secure strings substitution. This
@@ -1096,18 +1042,6 @@ class ApproovService {
     _exclusionURLRegexs.remove(urlRegex);
   }
 
-  /// Does nothing. Formerly allowed an Approov fetch operation to be performed as
-  /// early as possible.
-  ///
-  /// @deprecated This method is obsolete and is now a no-op. The underlying Approov
-  /// SDK manages prefetching automatically. Matches the rest of the Approov service
-  /// layer family (e.g. `approov-service-retrofit`, `approov-service-urlsession`).
-  @Deprecated(
-      'This method is obsolete and is now a no-op. The underlying Approov SDK manages prefetching automatically.')
-  static void prefetch() {
-    Log.w("$TAG: prefetch is no longer used and does nothing.");
-  }
-
   /// Performs a precheck to determine if the app will pass attestation. This requires secure
   /// strings to be enabled for the account, although no strings need to be set up. This will
   /// likely require network access so may take some time to complete. It should always be called
@@ -1166,7 +1100,6 @@ class ApproovService {
       Map fetchResultMap = await completer.future;
       fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
         fetchResultMap,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
       String isolate = _isRootIsolate ? "root" : "background";
@@ -1325,7 +1258,6 @@ class ApproovService {
       return ApproovTokenFetchResult.fromTokenFetchResultMap(
         results,
         requestURL: url,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
     } catch (err) {
@@ -1569,7 +1501,6 @@ class ApproovService {
       Map fetchResultMap = await completer.future;
       fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
         fetchResultMap,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
       String isolate = _isRootIsolate ? "root" : "background";
@@ -1642,7 +1573,6 @@ class ApproovService {
       Map fetchResultMap = await completer.future;
       fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
         fetchResultMap,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
       String isolate = _isRootIsolate ? "root" : "background";
@@ -1753,7 +1683,6 @@ class ApproovService {
           ApproovTokenFetchResult.fromTokenFetchResultMap(
         results,
         requestURL: url,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
       return tokenFetchResult;
@@ -1838,7 +1767,6 @@ class ApproovService {
         fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
           fetchResultMap,
           requestURL: url,
-          proceedOnNetworkFail: _proceedOnNetworkFail,
           useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
         );
         String isolate = _isRootIsolate ? "root" : "background";
@@ -2100,7 +2028,6 @@ class ApproovService {
               ApproovTokenFetchResult.fromTokenFetchResultMap(
             fetchResultMap,
             requestURL: requestUrl,
-            proceedOnNetworkFail: _proceedOnNetworkFail,
             useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
           );
           String isolate = _isRootIsolate ? "root" : "background";

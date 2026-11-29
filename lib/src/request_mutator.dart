@@ -30,8 +30,7 @@ enum ApproovTokenFetchStatus {
 /// Result payload returned from an Approov fetch operation.
 ///
 /// This object carries both platform-provided result data and request-scoped
-/// callback context (for example the request URL and
-/// `proceedOnNetworkFail` snapshot).
+/// callback context (for example the request URL).
 class ApproovTokenFetchResult {
   /// Creates a token fetch result value.
   ///
@@ -46,7 +45,6 @@ class ApproovTokenFetchResult {
   /// @param loggableToken is a token-safe logging value
   /// @param traceID is the trace identifier associated with the fetch
   /// @param requestURL is the request URL associated with the fetch, if known
-  /// @param proceedOnNetworkFail is the active proceed-on-network-fail setting
   /// @param useApproovStatusIfNoToken indicates status fallback token semantics
   ApproovTokenFetchResult({
     required this.tokenFetchStatus,
@@ -60,7 +58,6 @@ class ApproovTokenFetchResult {
     required this.loggableToken,
     required this.traceID,
     required this.requestURL,
-    required this.proceedOnNetworkFail,
     required this.useApproovStatusIfNoToken,
   });
 
@@ -68,13 +65,11 @@ class ApproovTokenFetchResult {
   ///
   /// @param tokenFetchResultMap is the raw map returned by the platform plugin
   /// @param requestURL is an optional request URL associated with the fetch
-  /// @param proceedOnNetworkFail is the callback-time network failure policy
   /// @param useApproovStatusIfNoToken indicates status fallback token semantics
   /// @return a normalized [ApproovTokenFetchResult] instance
   factory ApproovTokenFetchResult.fromTokenFetchResultMap(
     Map tokenFetchResultMap, {
     String? requestURL,
-    bool proceedOnNetworkFail = false,
     bool useApproovStatusIfNoToken = false,
   }) {
     final parsedStatus = EnumToString.fromString(
@@ -94,7 +89,6 @@ class ApproovTokenFetchResult {
       loggableToken: tokenFetchResultMap["LoggableToken"] ?? "",
       traceID: tokenFetchResultMap["TraceID"] ?? "",
       requestURL: requestURL,
-      proceedOnNetworkFail: proceedOnNetworkFail,
       useApproovStatusIfNoToken: useApproovStatusIfNoToken,
     );
   }
@@ -132,26 +126,16 @@ class ApproovTokenFetchResult {
   /// Optional URL associated with the fetch operation.
   final String? requestURL;
 
-  /// Snapshot of `setProceedOnNetworkFail` at the callback point.
-  /// **Obsolete.** Always false: `ApproovService.setProceedOnNetworkFail` is a
-  /// no-op. Retained so custom mutators keep compiling; no default handler reads
-  /// it.
-  @Deprecated('Obsolete: always false. Express network-failure policy by '
-      'overriding the mutator handlers instead.')
-  final bool proceedOnNetworkFail;
-
   /// Snapshot of whether the status should be used as token value when empty.
   final bool useApproovStatusIfNoToken;
 
   /// Returns a copy of this result with optional callback-context overrides.
   ///
   /// @param requestURL overrides the request URL for callback consumers
-  /// @param proceedOnNetworkFail overrides network failure continuation policy
   /// @param useApproovStatusIfNoToken overrides status fallback token behavior
   /// @return a copied [ApproovTokenFetchResult] with requested overrides
   ApproovTokenFetchResult copyWith({
     String? requestURL,
-    bool? proceedOnNetworkFail,
     bool? useApproovStatusIfNoToken,
   }) {
     return ApproovTokenFetchResult(
@@ -166,7 +150,6 @@ class ApproovTokenFetchResult {
       loggableToken: loggableToken,
       traceID: traceID,
       requestURL: requestURL ?? this.requestURL,
-      proceedOnNetworkFail: proceedOnNetworkFail ?? this.proceedOnNetworkFail,
       useApproovStatusIfNoToken:
           useApproovStatusIfNoToken ?? this.useApproovStatusIfNoToken,
     );
@@ -479,9 +462,8 @@ class ApproovServiceMutator {
       case ApproovTokenFetchStatus.NO_NETWORK:
       case ApproovTokenFetchStatus.POOR_NETWORK:
       case ApproovTokenFetchStatus.MITM_DETECTED:
-        // Fail closed, unconditionally. Neither `proceedOnNetworkFail` (now an
-        // obsolete no-op) nor `setUseApproovStatusIfNoToken(true)` opens this
-        // path. The status fallback is a backend-visibility feature and must
+        // Fail closed, unconditionally. `setUseApproovStatusIfNoToken(true)`
+        // does not open this path. The status fallback is a backend-visibility feature and must
         // never decide whether a request is allowed to continue - enabling it
         // must not let a request proceed after the SDK reported
         // MITM_DETECTED. The default mutator must be fail-closed for every status except SUCCESS and
@@ -543,9 +525,8 @@ class ApproovServiceMutator {
       case ApproovTokenFetchStatus.POOR_NETWORK:
       case ApproovTokenFetchStatus.MITM_DETECTED:
         // Fail closed, matching approov-service-okhttp: sending the placeholder
-        // where a secret belongs is a silent downgrade. `proceedOnNetworkFail` is
-        // now an obsolete no-op; a custom mutator overriding this method is the
-        // supported way to proceed instead.
+        // where a secret belongs is a silent downgrade. A custom mutator
+        // overriding this method is the supported way to proceed instead.
         throw ApproovNetworkException(
             "Header substitution for $header: ${status.name}");
       case ApproovTokenFetchStatus.UNKNOWN_KEY:

@@ -80,7 +80,6 @@ void main() {
             loggableToken: 'loggable',
             traceID: '',
             requestURL: 'https://unprotected.example.com/',
-            proceedOnNetworkFail: false,
             useApproovStatusIfNoToken: false,
           ),
           'https://unprotected.example.com/'),

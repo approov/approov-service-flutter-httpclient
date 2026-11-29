@@ -11,14 +11,10 @@ void main() {
     ApproovService.setUseApproovStatusIfNoToken(false);
   });
 
-  test('setServiceMutator and aliases update active mutator', () {
+  test('setServiceMutator updates the active mutator', () {
     final custom = _RecordingMutator();
     ApproovService.setServiceMutator(custom);
     expect(ApproovService.getServiceMutator(), same(custom));
-
-    final alias = _RecordingMutator();
-    ApproovService.setApproovInterceptorExtensions(alias);
-    expect(ApproovService.getApproovInterceptorExtensions(), same(alias));
 
     ApproovService.setServiceMutator(null);
     expect(ApproovService.getServiceMutator(), isNot(same(custom)));
@@ -67,17 +63,6 @@ void main() {
     expect(
       () => mutator.handleInterceptorFetchTokenResult(
           _result(ApproovTokenFetchStatus.NO_NETWORK),
-          'https://api.example.com'),
-      throwsA(isA<ApproovNetworkException>()),
-    );
-    expect(
-      // proceedOnNetworkFail is an obsolete no-op: it no longer opens this path,
-      // so a network failure still fails closed regardless of the flag. A custom
-      // mutator overriding this handler is the supported way to proceed.
-      () => mutator.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.NO_NETWORK,
-              // ignore: deprecated_member_use_from_same_package
-              proceedOnNetworkFail: true),
           'https://api.example.com'),
       throwsA(isA<ApproovNetworkException>()),
     );
@@ -208,29 +193,6 @@ void main() {
     ApproovService.setUseApproovStatusIfNoToken(false);
     expect(ApproovService.getUseApproovStatusIfNoToken(), isFalse);
   });
-  test('setProceedOnNetworkFail is an obsolete no-op', () {
-    // The setter must not change any behaviour. Calling it with true and then
-    // exercising the default mutator on a network failure must still fail closed.
-    // ignore: deprecated_member_use_from_same_package
-    ApproovService.setProceedOnNetworkFail(true);
-    expect(
-      () => ApproovServiceMutator.DEFAULT.handleInterceptorFetchTokenResult(
-          _result(ApproovTokenFetchStatus.NO_NETWORK),
-          'https://api.example.com'),
-      throwsA(isA<ApproovNetworkException>()),
-    );
-    expect(
-      () => ApproovServiceMutator.DEFAULT
-          .handleInterceptorHeaderSubstitutionResult(
-              _result(ApproovTokenFetchStatus.NO_NETWORK), 'X-Api-Key'),
-      throwsA(isA<ApproovNetworkException>()),
-    );
-    expect(
-      ApproovService.runtimeStateForTesting()['proceedOnNetworkFail'],
-      isFalse,
-      reason: 'the setter must not record the value either',
-    );
-  });
 }
 
 class _RecordingMutator extends ApproovServiceMutator {
@@ -246,7 +208,6 @@ class _RecordingMutator extends ApproovServiceMutator {
 
 ApproovTokenFetchResult _result(
   ApproovTokenFetchStatus status, {
-  bool proceedOnNetworkFail = false,
   bool useApproovStatusIfNoToken = false,
 }) {
   return ApproovTokenFetchResult(
@@ -261,7 +222,6 @@ ApproovTokenFetchResult _result(
     loggableToken: '',
     traceID: '',
     requestURL: 'https://api.example.com',
-    proceedOnNetworkFail: proceedOnNetworkFail,
     useApproovStatusIfNoToken: useApproovStatusIfNoToken,
   );
 
