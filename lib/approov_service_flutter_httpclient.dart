@@ -249,6 +249,9 @@ class ApproovService {
   static ApproovMessageSigning? _messageSigning;
   static bool _installMessageSigningAvailable = true;
 
+  // true once the use of the device clock for the server adjusted time has been logged at warning level
+  static bool _serverTimeFallbackLogged = false;
+
   // cached host certificates obtaining from probing the relevant host domains
   static Map<String, List<Uint8List>?> _hostCertificates =
       Map<String, List<Uint8List>?>();
@@ -1535,6 +1538,51 @@ class ApproovService {
     }
   }
 
+  /// Gets the current time in milliseconds since the epoch, adjusted by the offset between the device
+  /// clock and the clock of the Approov servers that the SDK learns at each attestation. Before the
+  /// first attestation of the installation it is the device clock. Message signatures take their created
+  /// and expires times from it, so that a device whose clock is wrong still signs within the window your
+  /// backend accepts. Note that this gives the device clock if Approov protection is not enabled or the
+  /// server adjusted time is not available.
+  ///
+  /// @return the current time in milliseconds since the epoch, adjusted to the Approov servers' clock
+  static Future<int> getServerAdjustedCurrentTimeMS() async {
+    // we only ask the SDK if Approov protection is enabled
+    try {
+      await _requireInitialized();
+    } catch (_) {
+      return DateTime.now().millisecondsSinceEpoch;
+    }
+    if (!_isApproovActive) return DateTime.now().millisecondsSinceEpoch;
+
+    // get the time from the SDK, using the device clock if it is not available
+    String reason;
+    try {
+      final time =
+          await _fgChannel.invokeMethod<int>('getServerAdjustedCurrentTimeMS');
+      if ((time != null) && (time > 0)) return time;
+      reason = "no time returned";
+    } on Exception catch (err) {
+      reason = "$err";
+    }
+    final line =
+        "$TAG: getServerAdjustedCurrentTimeMS unavailable, using the device clock: $reason";
+    if (_serverTimeFallbackLogged) {
+      Log.d(line);
+    } else {
+      _serverTimeFallbackLogged = true;
+      Log.w(line);
+    }
+    return DateTime.now().millisecondsSinceEpoch;
+  }
+
+  /// Clears the once per process flags of the message signing logs, so that each test sees the first
+  /// log of a kind at its visible level.
+  @visibleForTesting
+  static void resetMissingSignatureLogsForTesting() {
+    _serverTimeFallbackLogged = false;
+  }
+
   /// Fetches a secure string with the given key. If newDef is not null then a
   /// secure string for the particular app instance may be defined. In this case the
   /// new value is returned as the secure string. Use of an empty string for newDef removes
@@ -2383,6 +2431,12 @@ class ApproovService {
           stagedHeaders.putIfAbsent(key, () => <String>[]).add(value);
         },
       );
+
+      // the created and expires parameters take the server adjusted time, which is only fetched if needed
+      final factory = factoryForHost(messageSigning, request.uri.host);
+      if ((factory != null) && needsSigningTime(factory)) {
+        setSigningTimeMillis(context, await getServerAdjustedCurrentTimeMS());
+      }
 
       final params = messageSigning.buildParametersFor(request.uri, context);
       if (params == null) {

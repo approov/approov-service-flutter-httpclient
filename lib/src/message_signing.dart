@@ -241,7 +241,10 @@ class SignatureParametersFactory {
     params.setAlg(
         _useAccountMessageSigning ? 'hmac-sha256' : 'ecdsa-p256-sha256');
 
-    final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+    // the signing time is the server adjusted time set by the service layer, or the device clock
+    final now = (context._signingTimeMillis ??
+            DateTime.now().millisecondsSinceEpoch) ~/
+        1000;
     if (_addCreated) params.setCreated(now);
     if (_expiresLifetimeSeconds > 0)
       params.setExpires(now + _expiresLifetimeSeconds);
@@ -376,6 +379,10 @@ class ApproovSigningContext {
   final void Function(String name, String value)? onSetHeader;
   final void Function(String name, String value)? onAddHeader;
 
+  // the time for the created and expires parameters in milliseconds since the epoch, or null for the
+  // device clock
+  int? _signingTimeMillis;
+
   /// Returns true when a header with the provided name is present.
   bool hasField(String name) => _headers.containsKey(name.toLowerCase());
 
@@ -487,6 +494,34 @@ class ApproovSigningContext {
 
   /// Returns a copy of the tracked headers map for inspection or replay.
   Map<String, List<String>> snapshotHeaders() => LinkedHashMap.of(_headers);
+}
+
+/// Sets the time that the created and expires signature parameters are taken from. This is
+/// internal to the package.
+///
+/// @param context is the signing context of the request
+/// @param timeMillis is the time in milliseconds since the epoch
+void setSigningTimeMillis(ApproovSigningContext context, int timeMillis) {
+  context._signingTimeMillis = timeMillis;
+}
+
+/// Determines if a factory adds a created or expires parameter, so that the signing time is needed.
+/// This is internal to the package.
+///
+/// @param factory is the factory to check
+/// @return true if the factory needs the signing time
+bool needsSigningTime(SignatureParametersFactory factory) {
+  return factory._addCreated || (factory._expiresLifetimeSeconds > 0);
+}
+
+/// Gets the factory used for a host. This is internal to the package.
+///
+/// @param signing is the message signing configuration
+/// @param host is the host of the request
+/// @return the factory for the host, or the default factory, or null if neither is set
+SignatureParametersFactory? factoryForHost(
+    ApproovMessageSigning signing, String host) {
+  return signing._factoryForHost(host);
 }
 
 /// Coordinates signature parameter factories across different hosts.
