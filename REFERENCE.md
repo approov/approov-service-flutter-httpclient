@@ -22,11 +22,10 @@ Each method that calls the Approov SDK waits for any `initialize` in progress. B
 
 | In bypass mode | Methods |
 | :--- | :--- |
-| throws `ApproovException` with `Approov is not enabled` in its message | `precheck`, `getDeviceID`, `fetchToken`, `getMessageSignature`, `getAccountMessageSignature`, `getInstallMessageSignature`, `fetchSecureString`, `fetchCustomJWT`, `setDevKey`, `setInstallAttributes` |
+| throws `ApproovException` with `Approov is not enabled` in its message | `precheck`, `getDeviceID`, `fetchToken`, `getMessageSignature`, `getAccountMessageSignature`, `getInstallMessageSignature`, `fetchSecureString`, `fetchCustomJWT`, `setDevKey`, `setInstallAttributes`, `getServerAdjustedCurrentTimeMS` |
 | returns an empty map | `getPins` |
 | does nothing | `setDataHashInToken` |
 | returns the URI unchanged | `substituteQueryParam` |
-| returns the device time, also before `initialize` | `getServerAdjustedCurrentTimeMS` |
 | returns `""`, also before `initialize` | `getLastARC` |
 
 ## ApproovService
@@ -205,7 +204,7 @@ Use `getAccountMessageSignature`.
 static Future<int> getServerAdjustedCurrentTimeMS()
 ```
 
-Returns the current time in milliseconds since the epoch, corrected to the clock of the Approov servers. Before `initialize`, in bypass mode or on an error, it returns the device time. It never throws.
+Returns the current time in milliseconds since the epoch, corrected to the clock of the Approov servers. If the SDK does not give the time, it returns the device time. It throws `ApproovException` before `initialize` and in bypass mode, as `fetchToken` does.
 
 ### Attestation
 

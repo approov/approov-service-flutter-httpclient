@@ -1581,20 +1581,21 @@ class ApproovService {
   /// clock and the clock of the Approov servers that the SDK learns at each attestation. Before the
   /// first attestation of the installation it is the device clock. Message signatures take their created
   /// and expires times from it, so that a device whose clock is wrong still signs within the window your
-  /// backend accepts. Note that this gives the device clock if Approov protection is not enabled or the
-  /// server adjusted time is not available.
+  /// backend accepts. Note that this gives the device clock if the server adjusted time is not available.
   ///
   /// @return the current time in milliseconds since the epoch, adjusted to the Approov servers' clock
+  /// @throws ApproovException if Approov is not initialized or is in bypass mode
   static Future<int> getServerAdjustedCurrentTimeMS() async {
-    // we only ask the SDK if Approov protection is enabled
-    try {
-      await _requireInitialized();
-    } catch (_) {
-      return DateTime.now().millisecondsSinceEpoch;
-    }
-    if (!_isApproovActive) return DateTime.now().millisecondsSinceEpoch;
+    await _requireInitialized();
+    if (!_isApproovActive) throw ApproovException("Approov is not enabled");
+    return _serverAdjustedTimeMS();
+  }
 
-    // get the time from the SDK, using the device clock if it is not available
+  /// Gets the server adjusted time from the SDK, using the device clock with one warning if the SDK does
+  /// not give it. Message signing calls this directly, so that it never fails on the time.
+  ///
+  /// @return the current time in milliseconds since the epoch
+  static Future<int> _serverAdjustedTimeMS() async {
     String reason;
     try {
       final time =
@@ -2517,7 +2518,7 @@ class ApproovService {
         return;
       }
       if (needsSigningTime(factory)) {
-        setSigningTimeMillis(context, await getServerAdjustedCurrentTimeMS());
+        setSigningTimeMillis(context, await _serverAdjustedTimeMS());
       }
 
       final params = messageSigning.buildParametersFor(request.uri, context);

@@ -116,21 +116,21 @@ void main() {
   }
 
   group('getServerAdjustedCurrentTimeMS', () {
-    test('returns the device time without a native call before initialize',
-        () async {
-      final before = DateTime.now().millisecondsSinceEpoch;
-      final time = await ApproovService.getServerAdjustedCurrentTimeMS();
-      expect(time, greaterThanOrEqualTo(before));
-      expect(time, lessThanOrEqualTo(DateTime.now().millisecondsSinceEpoch));
+    test('throws before initialize, as fetchToken does', () async {
+      final failure = await ApproovService.getServerAdjustedCurrentTimeMS()
+          .then<Object?>((_) => null, onError: (Object err) => err);
+      expect(failure.runtimeType, ApproovException);
+      expect((failure as ApproovException).cause,
+          'ApproovService has not been initialized');
       expect(calls, isNot(contains('getServerAdjustedCurrentTimeMS')));
     });
 
-    test('returns the device time without a native call in bypass mode',
-        () async {
+    test('throws in bypass mode, as fetchToken does', () async {
       await ApproovService.initialize('');
-      final before = DateTime.now().millisecondsSinceEpoch;
-      final time = await ApproovService.getServerAdjustedCurrentTimeMS();
-      expect(time, greaterThanOrEqualTo(before));
+      final failure = await ApproovService.getServerAdjustedCurrentTimeMS()
+          .then<Object?>((_) => null, onError: (Object err) => err);
+      expect(failure.runtimeType, ApproovException);
+      expect((failure as ApproovException).cause, 'Approov is not enabled');
       expect(calls, isNot(contains('getServerAdjustedCurrentTimeMS')));
     });
 

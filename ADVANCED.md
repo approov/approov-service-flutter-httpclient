@@ -144,7 +144,7 @@ For each other failure, the package leaves out the signature that it cannot prod
 
 ### Time
 
-The `created` and `expires` parameters come from `ApproovService.getServerAdjustedCurrentTimeMS()`. This is the device time corrected to the clock of the Approov servers. Before `initialize`, in bypass mode or on an error, it is the device time.
+The `created` and `expires` parameters come from `ApproovService.getServerAdjustedCurrentTimeMS()`. This is the device time corrected to the clock of the Approov servers. If the SDK does not give the time, the package uses the device time and logs a warning once.
 
 ### What is signed
 
@@ -161,7 +161,6 @@ With `setDebugMode(true)` on the factory, the request also carries a `Signature-
 * A new `SignatureParametersFactory()` produces the account signature only.
 * The missing signature logs are once per isolate, not once per process.
 * `getInstallMessageSignature` returns the raw 64-byte `r||s` signature in base64. The OkHttp package returns DER.
-* `getServerAdjustedCurrentTimeMS()` returns the device time before `initialize` and in bypass mode. It does not throw.
 * An empty secure string does not replace the key. The key stays in the request.
 
 ## Header names

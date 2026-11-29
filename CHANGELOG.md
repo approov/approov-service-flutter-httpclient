@@ -31,7 +31,7 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - `ApproovServiceMutator.CLOSE_FAILURE`, the default, and `ApproovServiceMutator.ALWAYS_PROCEED`, which never fails a request because of its token fetch. See [what happens by default](ADVANCED.md#what-happens-by-default).
 - `ApproovDefaultMessageSigning`, a service mutator that signs requests, with `combined([decisions])`, `setDefaultFactory` and `putHostFactory`. See [message signing](ADVANCED.md#message-signing).
 - `SignatureParametersFactory.setUseInstallAndAccountMessageSigning()`, `setAddApproovTraceIDHeader(bool)` and `getAlgs()`.
-- `ApproovService.getServerAdjustedCurrentTimeMS()`, the current time adjusted to the clock of the Approov servers.
+- `ApproovService.getServerAdjustedCurrentTimeMS()`, the current time adjusted to the clock of the Approov servers. It throws `ApproovException` before `initialize` and in bypass mode, as `fetchToken` does.
 - `ApproovService.setInstallAttributes(String)`.
 - The names that all Approov packages use: `setTokenHeader`, `getTokenHeader`, `getTokenPrefix`, `setTraceIDHeader`, `getTraceIDHeader`, `isApproovServiceEnabled` and `isApproovProtectionEnabled`.
 - `ApproovLogLevel.INFO` and `ApproovLogLevel.DEBUG`. The default stays `WARNING`. The loggable token is logged at `DEBUG` only.
