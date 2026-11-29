@@ -173,6 +173,9 @@ class ApproovService {
   // initial configuration string provided
   static String? _initialConfig = null;
 
+  // the ARC of the most recent token, secure string or custom JWT fetch, or empty if there is none
+  static String _lastARC = "";
+
   // Sentinel recorded as _initialConfig when this isolate initialized with an
   // empty config but the process-wide native layer was already protected: the
   // isolate then behaves as protected (every guard here only tests emptiness)
@@ -773,6 +776,7 @@ class ApproovService {
   }
 
   static void _resetServiceStateAfterSuccessfulInitialization() {
+    _lastARC = "";
     _approovTokenHeader = APPROOV_HEADER;
     _approovTraceIDHeader = APPROOV_TRACE_ID_HEADER;
     _approovTokenPrefix = APPROOV_TOKEN_PREFIX;
@@ -1202,10 +1206,12 @@ class ApproovService {
         fetchResultMap,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(fetchResult);
       String isolate = _isRootIsolate ? "root" : "background";
       Log.d("$TAG: $isolate precheck: ${fetchResult.tokenFetchStatus.name}");
     } catch (err) {
-      throw ApproovException('$err');
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
     }
 
     await _invokeMutator("handlePrecheckResult",
@@ -1334,77 +1340,24 @@ class ApproovService {
     }
   }
 
-  /// Gets the last ARC (Attestation Response Code) for the device, if available.
+  /// Gets the Attestation Response Code (ARC) from the most recent token, secure string or custom JWT
+  /// fetch made by this layer, either for a request or by a direct method. It performs no fetch of its
+  /// own, so it can be read after a rejected request to correlate with your backend API. An empty string
+  /// is returned if no fetch has been made, if the last fetch carried no ARC or failed without a result,
+  /// or if ARC is not enabled for the account. Note that it is preferable to obtain the ARC on the server
+  /// side where possible.
   ///
-  /// This triggers an Approov token fetch against one configured protected host (selected from the
-  /// dynamic pin set) to ensure an ARC is obtained. The wildcard pin entry (`*`) is ignored.
-  ///
-  /// @return the ARC string or an empty string if none is available
+  /// @return the ARC of the most recent fetch, or an empty string
   static Future<String> getLastARC() async {
-    Log.i("$TAG: getLastARC invoked");
-    try {
-      await _requireInitialized();
-      final pins = await getPins("public-key-sha256");
-      String? hostname;
-      for (final key in pins.keys) {
-        if (key is String && key != "*") {
-          hostname = key;
-          break;
-        }
-      }
-      if (hostname == null || hostname.isEmpty) {
-        Log.i("$TAG: getLastARC: no host pinning information available");
-        return "";
-      }
-
-      final url = "https://$hostname/";
-      // Avoid relying on platform->Dart callbacks: we only need the final ARC value, so we
-      // always use the background "waitForFetchValue" mechanism which works consistently
-      // across isolates.
-      final fetchResult = await _fetchApproovTokenNoCallback(url);
-      final arc = fetchResult.token.isNotEmpty ? fetchResult.arc : "";
-      Log.i("$TAG: getLastARC: $arc");
-      return arc;
-    } on ApproovException catch (e) {
-      debugPrint('$TAG: getLastARC Approov error: $e');
-      return "";
-    } catch (err) {
-      Log.e("$TAG: getLastARC exception $err");
-      return "";
-    }
+    return _lastARC;
   }
 
-  static Future<ApproovTokenFetchResult> _fetchApproovTokenNoCallback(
-      String url) async {
-    await _requireInitialized();
-    Log.i(
-        "$TAG: _fetchApproovTokenNoCallback invoked: after requireInitialized");
-
-    try {
-      final transactionID = ApproovService.transactionID.toString();
-      ApproovService.transactionID++;
-
-      final Map<String, dynamic> arguments = <String, dynamic>{
-        "transactionID": transactionID,
-        "url": url,
-        "performCallBack": "NO",
-      };
-
-      await _invokeFgMethod('fetchApproovToken', arguments);
-
-      final Map<String, dynamic> waitArgs = <String, dynamic>{
-        "transactionID": transactionID,
-      };
-      final results = await _invokeBgMethod('waitForFetchValue', waitArgs);
-      _configEpoch = results['ConfigEpoch'];
-      return ApproovTokenFetchResult.fromTokenFetchResultMap(
-        results,
-        requestURL: url,
-        useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
-      );
-    } catch (err) {
-      throw ApproovException('$err');
-    }
+  /// Records the ARC of a fetch result as the most recent one. An empty ARC, or a fetch that failed
+  /// without a result, clears the previous value, as the ARC belongs to the last fetch.
+  ///
+  /// @param fetchResult is the fetch result, or null if the fetch failed without a result
+  static void _recordLastARC(ApproovTokenFetchResult? fetchResult) {
+    _lastARC = (fetchResult != null) ? fetchResult.arc : "";
   }
 
   /// Sets a hash of the given data value into any future Approov tokens obtained in the 'pay' claim. If the data values
@@ -1648,11 +1601,13 @@ class ApproovService {
         fetchResultMap,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(fetchResult);
       String isolate = _isRootIsolate ? "root" : "background";
       Log.d(
           "$TAG: $isolate fetchSecureString $type: $key, ${fetchResult.tokenFetchStatus.name}");
     } catch (err) {
-      throw ApproovException('$err');
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
     }
 
     await _invokeMutator("handleFetchSecureStringResult",
@@ -1720,11 +1675,13 @@ class ApproovService {
         fetchResultMap,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(fetchResult);
       String isolate = _isRootIsolate ? "root" : "background";
       Log.d(
           "$TAG: $isolate fetchCustomJWT: ${fetchResult.tokenFetchStatus.name}");
     } catch (err) {
-      throw ApproovException('$err');
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
     }
 
     await _invokeMutator("handleFetchCustomJWTResult",
@@ -1830,9 +1787,11 @@ class ApproovService {
         requestURL: url,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(tokenFetchResult);
       return tokenFetchResult;
     } catch (err) {
-      throw ApproovException('$err');
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -2342,12 +2301,15 @@ class ApproovService {
 
       // wait for the secure string fetch to complete
       Map fetchResultMap = await completer.future;
-      return ApproovTokenFetchResult.fromTokenFetchResultMap(
+      final fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
         fetchResultMap,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(fetchResult);
+      return fetchResult;
     } catch (err) {
       _platformTransactions.remove(transactionID);
+      _recordLastARC(null);
       throw ApproovException('$err', error: err);
     }
   }
@@ -2835,6 +2797,7 @@ class ApproovService {
     _futureInitialization = null;
     _isInitialized = false;
     _initialConfig = null;
+    _lastARC = "";
     _isRootIsolate = false;
     _resetServiceStateAfterSuccessfulInitialization();
     _configEpoch = 0;

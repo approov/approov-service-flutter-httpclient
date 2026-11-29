@@ -479,6 +479,46 @@ void main() {
     });
   });
 
+  group('last ARC', () {
+    test('getLastARC returns the ARC of the last fetch without a fetch',
+        () async {
+      await ApproovService.initialize('config');
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'approov-token',
+        'ARC': 'ARC-1',
+      };
+      expect(await harness.send('https://api.example.com/path'), 200);
+
+      final callsBefore = harness.calls.length;
+      expect(await ApproovService.getLastARC(), 'ARC-1');
+      expect(harness.calls.length, callsBefore,
+          reason: 'getLastARC makes no platform call');
+
+      // a later fetch without an ARC clears it
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'approov-token',
+      };
+      expect(await harness.send('https://api.example.com/path'), 200);
+      expect(await ApproovService.getLastARC(), '');
+    });
+
+    test('a direct fetch records its ARC and initialize clears it', () async {
+      await ApproovService.initialize('config');
+      harness.secureStrings['key'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'value',
+        'ARC': 'ARC-2',
+      };
+      expect(await ApproovService.fetchSecureString('key', null), 'value');
+      expect(await ApproovService.getLastARC(), 'ARC-2');
+
+      await ApproovService.initialize('config');
+      expect(await ApproovService.getLastARC(), '');
+    });
+  });
+
   group('mutator errors', () {
     test('a non-Approov error from a hook becomes an ApproovException',
         () async {

@@ -930,16 +930,8 @@ void main() {
       expect(bgCalls, isEmpty);
     });
 
-    test(
-        'getLastARC() already degrades to "" in bypass mode (no new guard needed)',
+    test('getLastARC() returns "" in bypass mode without a platform call',
         () async {
-      // getLastARC() calls getPins() internally, which now returns {} in
-      // bypass mode (see the getPins test above). With no pinned hostname
-      // available, getLastARC() takes its normal "no host pinning
-      // information available" return branch - it never even reaches its
-      // own pre-existing broad try/catch fallback. This test pins down that
-      // exact behavior end-to-end through the public API, complementing the
-      // code-reading confirmation in the task report.
       final fgCalls = <MethodCall>[];
       final bgCalls = <MethodCall>[];
       fgHandler = (call) async {
@@ -959,9 +951,7 @@ void main() {
 
       expect(arc, '');
       expect(fgCalls, isEmpty);
-      expect(bgCalls, isEmpty,
-          reason: 'getLastARC must not reach the platform channel in bypass '
-              'mode - getPins already short-circuits before it would');
+      expect(bgCalls, isEmpty);
     });
 
     test(
@@ -1492,9 +1482,8 @@ void main() {
               'coincidental');
     });
 
-    test(
-        'getLastARC() proceeds past the getPins short-circuit and reaches '
-        'the token-fetch path after a real config initialization', () async {
+    test('getLastARC() makes no platform call after a real initialization',
+        () async {
       final fgCalls = <MethodCall>[];
       final bgCalls = <MethodCall>[];
       fgHandler = (call) async {
@@ -1503,21 +1492,7 @@ void main() {
       };
       bgHandler = (call) async {
         bgCalls.add(call);
-        switch (call.method) {
-          case 'getPins':
-            return {
-              'example.com': ['pin-sha256-value']
-            };
-          case 'waitForFetchValue':
-            return {
-              'TokenFetchStatus': 'SUCCESS',
-              'Token': 'test-arc-token',
-              'ARC': 'test-arc-value',
-              'ConfigEpoch': 1,
-            };
-          default:
-            return null;
-        }
+        return null;
       };
 
       await ApproovService.initialize(
@@ -1525,31 +1500,9 @@ void main() {
       fgCalls.clear();
       bgCalls.clear();
 
-      // Unlike fetchToken()/precheck() above, getLastARC() uses
-      // _fetchApproovTokenNoCallback internally, which always waits via the
-      // background "waitForFetchValue" mechanism regardless of isolate, so
-      // (with a properly-shaped mock response) it resolves normally and can
-      // be awaited to completion here.
-      final arc = await ApproovService.getLastARC();
-
-      expect(
-        fgCalls.map((c) => c.method),
-        contains('fetchApproovToken'),
-        reason: 'a real configuration with pin data available must still '
-            'reach the token-fetch path via fetchApproovToken - the '
-            'getPins-derived short-circuit must not misfire while a '
-            'genuine initialization is settled (the C1 regression shape)',
-      );
-      expect(
-        bgCalls.map((c) => c.method),
-        containsAll(['getPins', 'waitForFetchValue']),
-        reason: 'getLastARC must consult getPins for pinned hosts and then '
-            'wait for the token fetch result via the background channel',
-      );
-      expect(arc, 'test-arc-value',
-          reason: 'getLastARC must return the real ARC value from the '
-              'token fetch result rather than the "" it would return if it '
-              'incorrectly took the no-pinning-information short-circuit');
+      expect(await ApproovService.getLastARC(), '');
+      expect(fgCalls, isEmpty);
+      expect(bgCalls, isEmpty);
     });
   });
   test('the user property reports the service layer name and version', () async {
