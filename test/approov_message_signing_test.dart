@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:approov_service_flutter_httpclient/approov_service_flutter_httpclient.dart';
 import 'package:approov_service_flutter_httpclient/src/structured_fields.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:logger/logger.dart';
@@ -279,6 +280,211 @@ void main() {
     });
   });
 
+  group('algorithms', () {
+    test('a bare factory signs with the account signature only', () {
+      expect(SignatureParametersFactory().getAlgs(), ['hmac-sha256']);
+    });
+
+    test('the default factory signs with the install signature only', () {
+      expect(SignatureParametersFactory.generateDefaultFactory().getAlgs(),
+          ['ecdsa-p256-sha256']);
+    });
+
+    test('the algorithm setters select the signatures', () {
+      final factory = SignatureParametersFactory();
+      expect(factory.setUseInstallMessageSigning().getAlgs(),
+          ['ecdsa-p256-sha256']);
+      expect(factory.setUseAccountMessageSigning().getAlgs(), ['hmac-sha256']);
+      expect(factory.setUseInstallAndAccountMessageSigning().getAlgs(),
+          ['ecdsa-p256-sha256', 'hmac-sha256']);
+    });
+
+    test('a factory with both signatures leaves the algorithm unset', () {
+      final params = _accountFactory()
+          .setUseInstallAndAccountMessageSigning()
+          .build(_context(Uri.parse('https://api.example.com/a')));
+      expect(params.algorithmIdentifier, isNull);
+    });
+  });
+
+  group('install and account signatures', () {
+    // the raw install signature and its canonical DER encoding
+    final installRaw = List<int>.generate(64, (i) => i + 1);
+    final installDer = [
+      0x30, 0x44, 0x02, 0x20, ...installRaw.sublist(0, 32), //
+      0x02, 0x20, ...installRaw.sublist(32),
+    ];
+    final accountRaw = utf8.encode('account-signature');
+
+    // the signature bases passed to the SDK, by method
+    late Map<String, String> bases;
+
+    // answers the signing methods, failing those named
+    void answerSigning({Set<String> failing = const {}}) {
+      bases = <String, String>{};
+      nativeMethods = (MethodCall call) async {
+        if (call.method.endsWith('MessageSignature')) {
+          bases[call.method] = (call.arguments as Map)['message'] as String;
+          if (failing.contains(call.method)) {
+            throw PlatformException(code: 'Approov.sign', message: 'no key');
+          }
+        }
+        switch (call.method) {
+          case 'getInstallMessageSignature':
+            return base64Encode(installDer);
+          case 'getAccountMessageSignature':
+            return base64Encode(accountRaw);
+        }
+        return null;
+      };
+    }
+
+    test('both signatures are members of the same headers', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory:
+              _accountFactory().setUseInstallAndAccountMessageSigning());
+      final headers = await send();
+      expect(headers['signature'], [
+        'install=:${base64Encode(installRaw)}:, '
+            'account=:${base64Encode(accountRaw)}:'
+      ]);
+      expect(headers['signature-input'], [
+        'install=("@method");alg="ecdsa-p256-sha256", '
+            'account=("@method");alg="hmac-sha256"'
+      ]);
+      expect(bases['getInstallMessageSignature'],
+          endsWith('("@method");alg="ecdsa-p256-sha256"'));
+      expect(bases['getAccountMessageSignature'],
+          endsWith('("@method");alg="hmac-sha256"'));
+    });
+
+    test('a missing install signature leaves out only its member', () async {
+      answerSigning(failing: {'getInstallMessageSignature'});
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory:
+              _accountFactory().setUseInstallAndAccountMessageSigning());
+      final headers = await send();
+      expect(headers['signature'], ['account=:${base64Encode(accountRaw)}:']);
+      expect(headers['signature-input'],
+          ['account=("@method");alg="hmac-sha256"']);
+    });
+
+    test('a missing account signature leaves out only its member', () async {
+      answerSigning(failing: {'getAccountMessageSignature'});
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory:
+              _accountFactory().setUseInstallAndAccountMessageSigning());
+      final headers = await send();
+      expect(headers['signature'], ['install=:${base64Encode(installRaw)}:']);
+    });
+
+    test('a malformed install signature leaves out only its member', () async {
+      answerSigning();
+      final signing = nativeMethods;
+      nativeMethods = (MethodCall call) async =>
+          (call.method == 'getInstallMessageSignature')
+              ? base64Encode([...installDer, 0x00])
+              : await signing(call);
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory:
+              _accountFactory().setUseInstallAndAccountMessageSigning());
+      final headers = await send();
+      expect(headers['signature'], ['account=:${base64Encode(accountRaw)}:']);
+    });
+
+    test('the request is sent unsigned if no signature is produced', () async {
+      answerSigning(failing: {
+        'getInstallMessageSignature',
+        'getAccountMessageSignature'
+      });
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory:
+              _accountFactory().setUseInstallAndAccountMessageSigning());
+      final headers = await send();
+      expect(headers['signature'], isNull);
+      expect(headers['signature-input'], isNull);
+      expect(headers['approov-token'], ['approov-token']);
+    });
+
+    test('parameters with no algorithm use the factory algorithms', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory: _NoAlgFactory(const ['ecdsa-p256-sha256']));
+      final headers = await send();
+      expect(headers['signature'], ['install=:${base64Encode(installRaw)}:']);
+    });
+
+    test('an empty algorithm list sends the request unsigned', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory: _NoAlgFactory(const []));
+      final headers = await send();
+      expect(headers['signature'], isNull);
+      expect(bases, isEmpty);
+    });
+
+    test('an unsupported factory algorithm aborts the request', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory: _NoAlgFactory(const ['rsa-pss-sha512']));
+      await expectLater(send(), throwsA(isA<ApproovException>()));
+    });
+
+    test('the debug digest has a member per signature', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory: _accountFactory()
+              .setUseInstallAndAccountMessageSigning()
+              .setDebugMode(true));
+      final headers = await send();
+      final install = sha256
+          .convert(utf8.encode(bases['getInstallMessageSignature']!))
+          .bytes;
+      final account = sha256
+          .convert(utf8.encode(bases['getAccountMessageSignature']!))
+          .bytes;
+      expect(headers['signature-base-digest'], [
+        'install=:${base64Encode(install)}:, '
+            'account=:${base64Encode(account)}:'
+      ]);
+    });
+
+    test('the trace ID header is signed only if the factory adds it', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.enableMessageSigning(
+          defaultFactory: _accountFactory().setAddApproovTraceIDHeader(true));
+      var headers = await send();
+      expect(headers['signature-input'],
+          ['account=("@method" "approov-traceid");alg="hmac-sha256"']);
+
+      ApproovService.enableMessageSigning(defaultFactory: _accountFactory());
+      headers = await send();
+      expect(headers['signature-input'],
+          ['account=("@method");alg="hmac-sha256"']);
+    });
+
+    test('the default factory does not sign the trace ID header', () async {
+      answerSigning();
+      await initialize();
+      ApproovService.enableMessageSigning();
+      final headers = await send();
+      expect(headers['signature-input']!.single,
+          isNot(contains('approov-traceid')));
+      expect(headers['signature-input']!.single, contains('"approov-token"'));
+    });
+  });
+
   group('signing time', () {
     test('created and expires are taken from the server adjusted time',
         () async {
@@ -332,6 +538,22 @@ ApproovSigningContext _context(Uri uri) {
     bodyBytes: null,
     tokenHeaderName: null,
   );
+}
+
+// _NoAlgFactory builds parameters with no algorithm and reports the given algorithms
+class _NoAlgFactory extends SignatureParametersFactory {
+  _NoAlgFactory(this.algs);
+
+  // the algorithms reported by the factory
+  final List<String> algs;
+
+  @override
+  List<String> getAlgs() => algs;
+
+  @override
+  SignatureParameters build(ApproovSigningContext context) {
+    return SignatureParameters()..addComponentIdentifier('@method');
+  }
 }
 
 // _NoPinningMutator makes the default decisions without pinning, so that loopback requests can be sent

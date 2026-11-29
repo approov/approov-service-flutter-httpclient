@@ -145,9 +145,12 @@ class SignatureParameters {
       _buildComponentIdentifier('@signature-params', null);
 
   /// Serializes the signature parameters into the canonical inner list representation.
-  String serializeComponentValue() {
+  String serializeComponentValue() => _toInnerList().serialize();
+
+  /// Gets the covered components and the parameters as an inner list.
+  SfInnerList _toInnerList() {
     final parameters = _parameters.isEmpty ? null : _parameters;
-    return SfInnerList(_componentIdentifiers, parameters).serialize();
+    return SfInnerList(_componentIdentifiers, parameters);
   }
 }
 
@@ -159,10 +162,12 @@ class SignatureParametersFactory {
   SignatureParameters? _baseParameters;
   String? _bodyDigestAlgorithm;
   bool _bodyDigestRequired = false;
+  bool _useInstallMessageSigning = false;
   bool _useAccountMessageSigning = true;
   bool _addCreated = false;
   int _expiresLifetimeSeconds = 0;
   bool _addApproovTokenHeader = false;
+  bool _addApproovTraceIDHeader = false;
   final List<String> _optionalHeaders = <String>[];
   bool _debugMode = false;
 
@@ -185,16 +190,41 @@ class SignatureParametersFactory {
     return this;
   }
 
-  /// Switches signing to the install (ECDSA) key path.
+  /// Switches signing to the install (ECDSA) key path only.
   SignatureParametersFactory setUseInstallMessageSigning() {
+    _useInstallMessageSigning = true;
     _useAccountMessageSigning = false;
     return this;
   }
 
-  /// Switches signing to the account (HMAC) key path.
+  /// Switches signing to the account (HMAC) key path only. This is the default of a newly constructed
+  /// factory.
   SignatureParametersFactory setUseAccountMessageSigning() {
+    _useInstallMessageSigning = false;
     _useAccountMessageSigning = true;
     return this;
+  }
+
+  /// Sets the factory to produce both the install and the account message signatures, as the members
+  /// `install` and `account` of the same `Signature` and `Signature-Input` headers over the same
+  /// covered components. A signature that cannot be produced is left out and the request proceeds
+  /// with the other one.
+  ///
+  /// @return this factory
+  SignatureParametersFactory setUseInstallAndAccountMessageSigning() {
+    _useInstallMessageSigning = true;
+    _useAccountMessageSigning = true;
+    return this;
+  }
+
+  /// Gets the signature algorithms configured on this factory, in the order the signatures are added.
+  ///
+  /// @return the algorithm identifiers
+  List<String> getAlgs() {
+    return <String>[
+      if (_useInstallMessageSigning) 'ecdsa-p256-sha256',
+      if (_useAccountMessageSigning) 'hmac-sha256',
+    ];
   }
 
   /// Enables or disables emitting the `created` parameter.
@@ -212,6 +242,15 @@ class SignatureParametersFactory {
   /// Controls whether the Approov token header is added to the component list.
   SignatureParametersFactory setAddApproovTokenHeader(bool add) {
     _addApproovTokenHeader = add;
+    return this;
+  }
+
+  /// Sets whether the Approov TraceID header is added to the component list when the request has it.
+  ///
+  /// @param add is true to sign the Approov TraceID header
+  /// @return this factory
+  SignatureParametersFactory setAddApproovTraceIDHeader(bool add) {
+    _addApproovTraceIDHeader = add;
     return this;
   }
 
@@ -238,8 +277,11 @@ class SignatureParametersFactory {
         ? SignatureParameters.copy(_baseParameters!)
         : SignatureParameters();
     params.debugMode = _debugMode;
-    params.setAlg(
-        _useAccountMessageSigning ? 'hmac-sha256' : 'ecdsa-p256-sha256');
+
+    // a single signature sets its algorithm here, while more than one leaves it unset so that a
+    // signature is produced for each configured algorithm
+    final algs = getAlgs();
+    if (algs.length == 1) params.setAlg(algs.single);
 
     // the signing time is the server adjusted time set by the service layer, or the device clock
     final now = (context._signingTimeMillis ??
@@ -253,6 +295,13 @@ class SignatureParametersFactory {
       final tokenHeader = context.tokenHeaderName;
       if (tokenHeader != null && context.hasField(tokenHeader)) {
         params.addComponentIdentifier(tokenHeader);
+      }
+    }
+
+    if (_addApproovTraceIDHeader) {
+      final traceIDHeader = context._traceIDHeaderName;
+      if ((traceIDHeader != null) && context.hasField(traceIDHeader)) {
+        params.addComponentIdentifier(traceIDHeader);
       }
     }
 
@@ -383,6 +432,9 @@ class ApproovSigningContext {
   // device clock
   int? _signingTimeMillis;
 
+  // the header carrying the Approov TraceID on the request, or null if there is none
+  String? _traceIDHeaderName;
+
   /// Returns true when a header with the provided name is present.
   bool hasField(String name) => _headers.containsKey(name.toLowerCase());
 
@@ -507,6 +559,35 @@ class ApproovSigningContext {
 /// @param timeMillis is the time in milliseconds since the epoch
 void setSigningTimeMillis(ApproovSigningContext context, int timeMillis) {
   context._signingTimeMillis = timeMillis;
+}
+
+/// Sets the header that carries the Approov TraceID on the request. This is internal to the package.
+///
+/// @param context is the signing context of the request
+/// @param header is the TraceID header, or null if the request has none
+void setTraceIDHeaderName(ApproovSigningContext context, String? header) {
+  context._traceIDHeaderName = header;
+}
+
+/// Serializes the Signature header, or the Signature-Base-Digest header, as a dictionary with a byte
+/// sequence member for each signature. This is internal to the package.
+///
+/// @param values is the bytes of each member, by signature identifier
+/// @return the header value
+String serializeByteSequenceDictionary(Map<String, Uint8List> values) {
+  return SfDictionary(values.map((id, bytes) => MapEntry(
+      id, SfDictionaryMember.item(SfItem.byteSequence(bytes))))).serialize();
+}
+
+/// Serializes the Signature-Input header as a dictionary with the covered components and parameters of
+/// each signature. This is internal to the package.
+///
+/// @param values is the signature parameters of each member, by signature identifier
+/// @return the header value
+String serializeSignatureInputDictionary(
+    Map<String, SignatureParameters> values) {
+  return SfDictionary(values.map((id, params) => MapEntry(
+      id, SfDictionaryMember.innerList(params._toInnerList())))).serialize();
 }
 
 /// Determines if a factory adds a created or expires parameter, so that the signing time is needed.

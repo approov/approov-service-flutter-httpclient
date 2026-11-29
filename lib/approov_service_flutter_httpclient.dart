@@ -2283,7 +2283,8 @@ class ApproovService {
         Log.d("$TAG: message signing skipped, the token fetch succeeded without a "
             "token so neither the install public key nor the account mskid is available");
       } else {
-        await _applyMessageSigning(request, pendingBodyBytes);
+        await _applyMessageSigning(
+            request, pendingBodyBytes, _messageSigning!, requestMutations);
       }
     }
 
@@ -2390,11 +2391,20 @@ class ApproovService {
     }
   }
 
+  /// Signs a request with the signatures configured for its host, adding them as the members of the
+  /// Signature and Signature-Input headers. A signature that cannot be produced is left out, and the
+  /// request proceeds unsigned if none is produced, since the backend is the enforcement point.
+  ///
+  /// @param request is the request to sign
+  /// @param pendingBodyBytes holds any buffered body bytes, or null for streaming
+  /// @param messageSigning is the message signing configuration
+  /// @param requestMutations is the protection applied to the request
+  /// @throws ApproovException if a required body digest cannot be generated or an algorithm is unsupported
   static Future<void> _applyMessageSigning(
-      HttpClientRequest request, Uint8List? pendingBodyBytes) async {
-    final messageSigning = _messageSigning;
-    if (messageSigning == null) return;
-
+      HttpClientRequest request,
+      Uint8List? pendingBodyBytes,
+      ApproovMessageSigning messageSigning,
+      ApproovRequestMutations requestMutations) async {
     try {
       // Header mutations are staged and applied to the live request only after
       // the whole signing flow succeeds, so a fail-open exit leaves the request
@@ -2431,40 +2441,71 @@ class ApproovService {
           stagedHeaders.putIfAbsent(key, () => <String>[]).add(value);
         },
       );
+      setTraceIDHeaderName(context, requestMutations.traceIDHeaderKey);
 
       // the created and expires parameters take the server adjusted time, which is only fetched if needed
       final factory = factoryForHost(messageSigning, request.uri.host);
-      if ((factory != null) && needsSigningTime(factory)) {
+      if (factory == null) {
+        Log.d("$TAG: no message signing factory for ${request.uri.host}");
+        return;
+      }
+      if (needsSigningTime(factory)) {
         setSigningTimeMillis(context, await getServerAdjustedCurrentTimeMS());
       }
 
       final params = messageSigning.buildParametersFor(request.uri, context);
       if (params == null) {
-        Log.d("$TAG: no message signing parameters for ${request.uri}");
+        Log.d("$TAG: no message signing parameters for ${request.uri.host}");
         return;
       }
 
-      final alg = params.algorithmIdentifier;
-      if (alg == null) {
-        // A params object with no algorithm is the same misconfiguration class
-        // as an unsupported one - approov-service-okhttp fails closed for both
-        // via its unsupported-algorithm switch default.
-        throw UnsupportedSignatureAlgorithmException(
-            'Signature parameters missing alg identifier');
+      // determine the algorithms to sign with, which is the algorithm of the parameters if they set one
+      // or otherwise the algorithms configured on the factory
+      final paramsAlg = params.algorithmIdentifier;
+      final algs = (paramsAlg != null) ? <String>[paramsAlg] : factory.getAlgs();
+      if (algs.isEmpty) {
+        Log.e("$TAG: Message signing: no usable algorithm, proceeding unsigned: "
+            "empty algorithm list");
+        return;
       }
-      if (!_isSupportedSignatureAlgorithm(alg)) {
-        throw UnsupportedSignatureAlgorithmException(
-            'Unsupported signature alg: $alg');
-      }
-
-      final signatureBase =
-          SignatureBaseBuilder(params, context).createSignatureBase();
-      final signature = await _signCanonicalMessage(signatureBase, alg);
-      if (signature.isEmpty) {
-        throw StateError('message signing returned empty signature');
+      for (final alg in algs) {
+        if (!_isSupportedSignatureAlgorithm(alg)) {
+          throw UnsupportedSignatureAlgorithmException(
+              'Unsupported signature alg: $alg');
+        }
       }
 
-      final signatureLabel = _signatureLabelForAlg(alg);
+      // generate a signature per algorithm over the same covered components, each with its own
+      // signature base since the base includes the algorithm
+      final signatures = <String, Uint8List>{};
+      final signatureInputs = <String, SignatureParameters>{};
+      final signatureBases = <String, String>{};
+      final missing = <String, String>{};
+      for (final alg in algs) {
+        final algParams = SignatureParameters.copy(params)..setAlg(alg);
+        final signatureBase =
+            SignatureBaseBuilder(algParams, context).createSignatureBase();
+        final signatureID = _signatureLabelForAlg(alg);
+        final signature = (alg == _installSignatureAlg)
+            ? await _installSignature(signatureBase, missing)
+            : await _accountSignature(signatureBase, missing);
+        if (signature == null) continue;
+        signatures[signatureID] = signature;
+        signatureInputs[signatureID] = algParams;
+        signatureBases[signatureID] = signatureBase;
+      }
+      if (signatures.isEmpty) {
+        final reasons = missing.entries
+            .map((entry) => ": ${entry.key} signature ${entry.value}")
+            .join();
+        Log.e("$TAG: Message signing: no signature produced, proceeding unsigned$reasons");
+        return;
+      }
+      missing.forEach((signatureID, reason) {
+        Log.w("$TAG: Message signing: $signatureID signature $reason, signed without it");
+      });
+
+      // each signature is a byte sequence member of the same Signature and Signature-Input dictionaries
       void stageReplacement(String name, String value) {
         final key = name.toLowerCase();
         stagedNames[key] = name;
@@ -2472,14 +2513,15 @@ class ApproovService {
         stagedHeaders[key] = <String>[value];
       }
 
-      stageReplacement('Signature', '$signatureLabel=:${signature}:');
-      stageReplacement('Signature-Input',
-          '$signatureLabel=${params.serializeComponentValue()}');
-
+      stageReplacement('Signature', serializeByteSequenceDictionary(signatures));
+      stageReplacement(
+          'Signature-Input', serializeSignatureInputDictionary(signatureInputs));
       if (params.debugMode) {
-        final digest = sha256.convert(utf8.encode(signatureBase)).bytes;
+        final digests = signatureBases.map((signatureID, signatureBase) =>
+            MapEntry(signatureID,
+                Uint8List.fromList(sha256.convert(utf8.encode(signatureBase)).bytes)));
         stageReplacement(
-            'Signature-Base-Digest', 'sha-256=:${base64Encode(digest)}:');
+            'Signature-Base-Digest', serializeByteSequenceDictionary(digests));
       }
 
       stagedHeaders.forEach((key, values) {
@@ -2496,14 +2538,14 @@ class ApproovService {
       // fail-closed to fail-open when a message is reworded): only the two
       // deliberate fail-closed conditions -
       // a required body digest that cannot be generated, and an unsupported
-      // or missing signing algorithm - abort the request, mirroring
+      // signing algorithm - abort the request, mirroring
       // approov-service-okhttp. Everything else proceeds unsigned; the
       // backend is the enforcement point.
       if (err is RequiredBodyDigestException ||
           err is UnsupportedSignatureAlgorithmException) {
         throw ApproovException("Message signing failed: $err");
       }
-      Log.e("$TAG: skipping message signing for ${request.uri}: $err");
+      Log.e("$TAG: Message signing: failed to add the signatures, proceeding unsigned: $err");
     }
   }
 
@@ -2521,19 +2563,6 @@ class ApproovService {
     return _signatureAlgorithmLabels.containsKey(algorithmIdentifier);
   }
 
-  static Future<String> _signCanonicalMessage(
-      String message, String algorithmIdentifier) async {
-    switch (algorithmIdentifier) {
-      case _installSignatureAlg:
-        return await _getInstallMessageSignature(message);
-      case _accountSignatureAlg:
-        return await getAccountMessageSignature(message);
-      default:
-        throw UnsupportedSignatureAlgorithmException(
-            'Unsupported signature alg: $algorithmIdentifier');
-    }
-  }
-
   static String _signatureLabelForAlg(String algorithmIdentifier) {
     final label = _signatureAlgorithmLabels[algorithmIdentifier];
     if (label == null) {
@@ -2543,28 +2572,102 @@ class ApproovService {
     return label;
   }
 
+  /// Gets the install message signature over a message as base64 of the raw r||s form.
+  ///
+  /// @param message is the message to sign
+  /// @return base64 of the raw install message signature
+  /// @throws StateError if the signature is not available
   static Future<String> _getInstallMessageSignature(String message) async {
-    if (!_installMessageSigningAvailable) {
-      throw StateError('install message signing not supported');
+    final missing = <String, String>{};
+    final signature = await _installSignature(message, missing);
+    if (signature == null) {
+      throw StateError('install message signature ${missing.values.join()}');
     }
+    return base64Encode(signature);
+  }
+
+  /// Produces the install message signature over a message as the raw 64 byte r||s value that
+  /// ecdsa-p256-sha256 requires.
+  ///
+  /// @param message is the signature base
+  /// @param missing receives the reason, by signature identifier, if the signature is not available
+  /// @return the signature bytes, or null if not available
+  static Future<Uint8List?> _installSignature(
+      String message, Map<String, String> missing) async {
+    const signatureID = 'install';
+    if (!_installMessageSigningAvailable) {
+      missing[signatureID] = "unavailable: not supported on this platform";
+      return null;
+    }
+
+    // get the DER signature from the SDK
+    String? encoded;
     try {
-      final result = await _fgChannel
-          .invokeMethod<String>('getInstallMessageSignature', <String, dynamic>{
-        "message": message,
-      });
-      if (result == null || result.isEmpty) {
-        throw StateError('install message signature empty');
-      }
-      final derSignature = base64Decode(result);
-      final rawSignature = _decodeDerEcdsaSignature(derSignature);
-      return base64Encode(rawSignature);
+      encoded = await _fgChannel.invokeMethod<String>(
+          'getInstallMessageSignature', <String, dynamic>{"message": message});
     } on MissingPluginException {
       _installMessageSigningAvailable = false;
-      Log.e("$TAG: getInstallMessageSignature not available on this platform");
-      throw StateError('install message signing not supported');
+      missing[signatureID] = "unavailable: not supported on this platform";
+      return null;
     } catch (err) {
-      Log.e("$TAG: getInstallMessageSignature error: $err");
-      throw StateError('install message signing failed: $err');
+      missing[signatureID] = "unavailable: $err";
+      return null;
+    }
+    if ((encoded == null) || encoded.isEmpty) {
+      missing[signatureID] = "unavailable";
+      return null;
+    }
+
+    // decode the signature from ASN.1 DER format
+    Uint8List der;
+    try {
+      der = base64Decode(encoded);
+    } catch (err) {
+      missing[signatureID] = "not base64: $err";
+      return null;
+    }
+    try {
+      return _decodeDerEcdsaSignature(der);
+    } catch (err) {
+      missing[signatureID] = "not ASN.1 DER ES256: $err";
+      return null;
+    }
+  }
+
+  /// Produces the account message signature over a message, which may not be available as the account
+  /// key is only delivered on a successful attestation.
+  ///
+  /// @param message is the signature base
+  /// @param missing receives the reason, by signature identifier, if the signature is not available
+  /// @return the signature bytes, or null if not available
+  static Future<Uint8List?> _accountSignature(
+      String message, Map<String, String> missing) async {
+    const signatureID = 'account';
+
+    // get the signature from the SDK, with the older method name for a platform layer without the newer
+    String? encoded;
+    final arguments = <String, dynamic>{"message": message};
+    try {
+      try {
+        encoded = await _fgChannel.invokeMethod<String>(
+            'getAccountMessageSignature', arguments);
+      } on MissingPluginException {
+        encoded = await _fgChannel.invokeMethod<String>(
+            'getMessageSignature', arguments);
+      }
+    } catch (err) {
+      missing[signatureID] = "unavailable: $err";
+      return null;
+    }
+    if ((encoded == null) || encoded.isEmpty) {
+      missing[signatureID] = "unavailable";
+      return null;
+    }
+    try {
+      return base64Decode(encoded);
+    } catch (err) {
+      missing[signatureID] = "not base64: $err";
+      return null;
     }
   }
 

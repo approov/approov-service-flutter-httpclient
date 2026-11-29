@@ -846,9 +846,9 @@ void main() {
             'request reaches the network');
   });
 
-  test('missing signing algorithm aborts the request (fail-closed)',
+  test('missing signing algorithm signs with the factory algorithms',
       () async {
-    var serverSawRequest = false;
+    List<String>? signatureSeen;
     channelHandler = (MethodCall call) async {
       switch (call.method) {
         case 'setUserProperty':
@@ -875,6 +875,8 @@ void main() {
             null,
           );
           return null;
+        case 'getAccountMessageSignature':
+          return 'YWNjb3VudC1zaWduYXR1cmU=';
         default:
           return null;
       }
@@ -883,7 +885,7 @@ void main() {
 
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final serverSubscription = server.listen((request) async {
-      serverSawRequest = true;
+      signatureSeen = request.headers['signature'];
       request.response.statusCode = 200;
       await request.response.close();
     });
@@ -894,8 +896,8 @@ void main() {
 
     await ApproovService.initialize('test-config', 'test-missing-alg');
     ApproovService.setServiceMutator(_SkipPinningMutator());
-    // Parameters carrying no algorithm identifier at all must fail closed too, not
-    // fall back to a default or silently proceed unsigned.
+    // Parameters carrying no algorithm identifier sign with the algorithms of the
+    // factory, which is the account signature for a bare factory.
     ApproovService.enableMessageSigning(
         defaultFactory: _MissingAlgFactory());
 
@@ -906,13 +908,8 @@ void main() {
     final client = ApproovClient();
     addTearDown(client.close);
 
-    await expectLater(
-      client.get(Uri.parse('http://127.0.0.1:${server.port}/signed')),
-      throwsA(anyOf(isA<ApproovException>(), isA<Exception>())),
-    );
-    expect(serverSawRequest, false,
-        reason: 'a missing signing algorithm must abort before the '
-            'request reaches the network');
+    await client.get(Uri.parse('http://127.0.0.1:${server.port}/signed'));
+    expect(signatureSeen, ['account=:YWNjb3VudC1zaWduYXR1cmU=:']);
   });
 
   test('multi-value header adds are preserved in the signing context', () async {
