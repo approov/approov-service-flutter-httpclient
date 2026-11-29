@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import 'request_mutator.dart';
 import 'structured_fields.dart';
 
 /// Builds a component identifier item with optional Structured Fields parameters.
@@ -638,5 +640,176 @@ class ApproovMessageSigning {
     final factory = _factoryForHost(uri.host);
     if (factory == null) return null;
     return factory.build(context);
+  }
+}
+
+/// Signs a request with the given message signing configuration. This is internal to the package.
+typedef MessageSigningStep = Future<void> Function(ApproovMessageSigning signing);
+
+// the signing step of each request being processed, keyed by its mutations, which the processed request
+// hook of a signer takes
+final Expando<MessageSigningStep> _signingSteps =
+    Expando<MessageSigningStep>('signing steps');
+
+/// Sets the signing step of a request, for the processed request hook of a signer to take. This is
+/// internal to the package.
+///
+/// @param changes is the mutations of the request
+/// @param step is the signing step of the request
+void setSigningStep(ApproovRequestMutations changes, MessageSigningStep step) {
+  _signingSteps[changes] = step;
+}
+
+/// Takes the signing step of a request, so that it is run only once. This is internal to the package.
+///
+/// @param changes is the mutations of the request
+/// @return the signing step, or null if the request has none or it has already been taken
+MessageSigningStep? takeSigningStep(ApproovRequestMutations changes) {
+  final step = _signingSteps[changes];
+  _signingSteps[changes] = null;
+  return step;
+}
+
+/// ApproovDefaultMessageSigning is a service mutator that adds HTTP message signatures (RFC 9421) to the
+/// requests Approov protects. Install it with ApproovService.setServiceMutator after setting a default
+/// factory, and optionally factories for individual hosts:
+/// <pre>
+/// ApproovService.setServiceMutator(ApproovDefaultMessageSigning()
+///     .setDefaultFactory(SignatureParametersFactory.generateDefaultFactory()));
+/// </pre>
+/// Every request that gets an Approov token is signed after all the other changes Approov makes, and
+/// after the processed request hook of the decisions mutator, so that the signature covers what is
+/// sent. Every decision hook calls the hook of the decisions mutator.
+/// <p>
+/// A signature that cannot be produced is left out and the request proceeds with the other one, or
+/// unsigned, since your backend API is the enforcement point. The only failures that abort a request are
+/// configuration errors: a required body digest that cannot be generated, or an unsupported signature
+/// algorithm.
+class ApproovDefaultMessageSigning extends ApproovServiceMutator {
+  /// Constructs a message signing service mutator with no factory, so that nothing is signed until a
+  /// default factory or a host factory is set.
+  ///
+  /// @param decisions is the mutator whose decisions are made, or null for ApproovServiceMutator.DEFAULT
+  ApproovDefaultMessageSigning([ApproovServiceMutator? decisions])
+      : _decisions = decisions;
+
+  /// Gets a new message signing service mutator that adds both the install and the account signature
+  /// to every request that gets an Approov token. Its default factory is
+  /// SignatureParametersFactory.generateDefaultFactory() with both signatures. A signature that cannot
+  /// be produced is left out and the request goes ahead with the other one, or unsigned.
+  ///
+  /// @param decisions is the mutator whose decisions are made, or null for ApproovServiceMutator.DEFAULT
+  /// @return a new signer with the default factory set to sign with both signatures
+  static ApproovDefaultMessageSigning combined(
+      [ApproovServiceMutator? decisions]) {
+    return ApproovDefaultMessageSigning(decisions).setDefaultFactory(
+        SignatureParametersFactory.generateDefaultFactory()
+            .setUseInstallAndAccountMessageSigning());
+  }
+
+  // the mutator whose decisions the signer makes, or null for the default decisions
+  final ApproovServiceMutator? _decisions;
+
+  // the default factory and the factories for individual hosts
+  final ApproovMessageSigning _signing = ApproovMessageSigning();
+
+  // gets the mutator whose decisions the signer makes
+  ApproovServiceMutator get _decide =>
+      _decisions ?? ApproovServiceMutator.DEFAULT;
+
+  /// Sets the factory used for every host without a factory of its own.
+  ///
+  /// @param factory is the factory to be used, or null to sign nothing for such hosts
+  /// @return this signer
+  ApproovDefaultMessageSigning setDefaultFactory(
+      SignatureParametersFactory? factory) {
+    _signing._defaultFactory = factory;
+    return this;
+  }
+
+  /// Sets the factory used for requests to one host instead of the default factory.
+  ///
+  /// @param host is the host name, matched without regard to case
+  /// @param factory is the factory for the host, or null to use the default factory again
+  /// @return this signer
+  ApproovDefaultMessageSigning putHostFactory(
+      String host, SignatureParametersFactory? factory) {
+    if (factory == null) {
+      _signing._hostFactories.remove(host.toLowerCase());
+    } else {
+      _signing.putHostFactory(host, factory);
+    }
+    return this;
+  }
+
+  @override
+  FutureOr<void> handlePrecheckResult(ApproovTokenFetchResult approovResults) {
+    return _decide.handlePrecheckResult(approovResults);
+  }
+
+  @override
+  FutureOr<void> handleFetchTokenResult(
+      ApproovTokenFetchResult approovResults) {
+    return _decide.handleFetchTokenResult(approovResults);
+  }
+
+  @override
+  FutureOr<void> handleFetchSecureStringResult(
+      ApproovTokenFetchResult approovResults, String operation, String key) {
+    return _decide.handleFetchSecureStringResult(approovResults, operation, key);
+  }
+
+  @override
+  FutureOr<void> handleFetchCustomJWTResult(
+      ApproovTokenFetchResult approovResults) {
+    return _decide.handleFetchCustomJWTResult(approovResults);
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorShouldProcessRequest(
+      ApproovRequestSnapshot request) {
+    return _decide.handleInterceptorShouldProcessRequest(request);
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorFetchTokenResult(
+      ApproovTokenFetchResult approovResults, String url) {
+    return _decide.handleInterceptorFetchTokenResult(approovResults, url);
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorHeaderSubstitutionResult(
+      ApproovTokenFetchResult approovResults, String header) {
+    return _decide.handleInterceptorHeaderSubstitutionResult(
+        approovResults, header);
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorQueryParamSubstitutionResult(
+      ApproovTokenFetchResult approovResults, String queryKey) {
+    return _decide.handleInterceptorQueryParamSubstitutionResult(
+        approovResults, queryKey);
+  }
+
+  @override
+  FutureOr<bool> handlePinningShouldProcessRequest(
+      ApproovRequestSnapshot request) {
+    return _decide.handlePinningShouldProcessRequest(request);
+  }
+
+  /// Signs the request with the signatures configured for its host, after calling the processed request
+  /// hook of the decisions mutator so that the signature covers any change it makes.
+  ///
+  /// @param request is the request to sign
+  /// @param changes is the mutations applied to the request by Approov
+  /// @throws ApproovException if a required body digest cannot be generated or an algorithm is unsupported
+  @override
+  Future<void> handleInterceptorProcessedRequest(
+      dynamic request, ApproovRequestMutations changes) async {
+    await _decide.handleInterceptorProcessedRequest(request, changes);
+
+    // the signing step is only present for a request that gets an Approov token
+    final step = takeSigningStep(changes);
+    if (step != null) await step(_signing);
   }
 }

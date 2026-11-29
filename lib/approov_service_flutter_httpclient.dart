@@ -37,6 +37,7 @@ import 'src/message_signing.dart';
 import 'src/request_mutator.dart';
 export 'src/message_signing.dart'
     show
+        ApproovDefaultMessageSigning,
         ApproovMessageSigning,
         ApproovSigningContext,
         RequiredBodyDigestException,
@@ -257,6 +258,10 @@ class ApproovService {
   static bool _installMissingLogged = false;
   static bool _accountMissingLogged = false;
   static bool _unsignedLogged = false;
+
+  // true once a request signed by a service mutator while enableMessageSigning is configured too has
+  // been logged at warning level
+  static bool _signerAndEnabledSigningLogged = false;
 
   // cached host certificates obtaining from probing the relevant host domains
   static Map<String, List<Uint8List>?> _hostCertificates =
@@ -1590,6 +1595,7 @@ class ApproovService {
     _installMissingLogged = false;
     _accountMissingLogged = false;
     _unsignedLogged = false;
+    _signerAndEnabledSigningLogged = false;
   }
 
   /// Fetches a secure string with the given key. If newDef is not null then a
@@ -2280,30 +2286,56 @@ class ApproovService {
       }
     }
 
-    // the request is signed after the processed-request hook, so that the signature covers its changes
-    await _invokeMutator(
-        "handleInterceptorProcessedRequest",
-        (mutator) =>
-            mutator.handleInterceptorProcessedRequest(request, requestMutations),
-        mutator: serviceMutator,
-        isRequestPath: true);
-
     // Message signing needs the artifacts the token fetch delivers, and both of them
     // come from the token itself: install signing is verified against the public key
     // carried in the Approov token, and account signing uses the `mskid` claim inside
     // it. A SUCCESS with an empty token therefore has neither, so signing headers
     // would be unverifiable by any backend (sign only when the required artifacts exist). Skipping is
     // the fail-open outcome the layer already applies elsewhere in the signing flow.
-    final messageSigning = _messageSigning;
-    if ((messageSigning != null) &&
-        (fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS)) {
+    MessageSigningStep? signingStep;
+    if (fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS) {
       if (fetchResult.token.isEmpty) {
         Log.d("$TAG: message signing skipped, the token fetch succeeded without a "
             "token so neither the install public key nor the account mskid is available");
       } else {
-        await _applyMessageSigning(
-            request, pendingBodyBytes, messageSigning, requestMutations);
+        signingStep = (signing) => _applyMessageSigning(
+            request, pendingBodyBytes, signing, requestMutations);
+        setSigningStep(requestMutations, signingStep);
       }
+    }
+
+    // the request is signed after the processed-request hook, so that the signature covers its changes,
+    // by an ApproovDefaultMessageSigning service mutator in its hook or otherwise here
+    MessageSigningStep? untakenStep;
+    try {
+      await _invokeMutator(
+          "handleInterceptorProcessedRequest",
+          (mutator) =>
+              mutator.handleInterceptorProcessedRequest(request, requestMutations),
+          mutator: serviceMutator,
+          isRequestPath: true);
+    } finally {
+      untakenStep = takeSigningStep(requestMutations);
+    }
+    await _applyEnabledMessageSigning(signingStep, untakenStep);
+  }
+
+  /// Signs a request with the configuration of enableMessageSigning, unless a service mutator has
+  /// already signed it, in which case the service mutator wins and a warning is logged once.
+  ///
+  /// @param signingStep is the signing step of the request, or null if it is not to be signed
+  /// @param untakenStep is the signing step if no service mutator took it, or null otherwise
+  /// @throws ApproovException if a required body digest cannot be generated or an algorithm is unsupported
+  static Future<void> _applyEnabledMessageSigning(
+      MessageSigningStep? signingStep, MessageSigningStep? untakenStep) async {
+    final messageSigning = _messageSigning;
+    if ((signingStep == null) || (messageSigning == null)) return;
+    if (untakenStep != null) {
+      await untakenStep(messageSigning);
+    } else if (!_signerAndEnabledSigningLogged) {
+      _signerAndEnabledSigningLogged = true;
+      Log.w("$TAG: Message signing: both ApproovDefaultMessageSigning and enableMessageSigning "
+          "are configured, signing with the service mutator only");
     }
   }
 

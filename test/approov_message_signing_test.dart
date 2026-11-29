@@ -86,9 +86,9 @@ void main() {
 
   // sends a GET request through ApproovClient to a loopback server and returns the headers the server
   // received
-  Future<Map<String, List<String>>> send({String path = '/signed'}) async {
+  Future<Map<String, List<String>>> send({String host = '127.0.0.1'}) async {
     final observed = <String, List<String>>{};
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final server = await HttpServer.bind(host, 0);
     final subscription = server.listen((request) async {
       request.headers.forEach((name, values) => observed[name] = values);
       request.response.statusCode = 200;
@@ -104,7 +104,7 @@ void main() {
     final client = ApproovClient();
     addTearDown(client.close);
     final response =
-        await client.get(Uri.parse('http://127.0.0.1:${server.port}$path'));
+        await client.get(Uri.parse('http://$host:${server.port}/signed'));
     expect(response.statusCode, 200);
     return observed;
   }
@@ -561,6 +561,195 @@ void main() {
     });
   });
 
+  group('ApproovDefaultMessageSigning', () {
+    // answers both signing methods
+    void answerSigning() {
+      nativeMethods = (MethodCall call) async {
+        switch (call.method) {
+          case 'getInstallMessageSignature':
+            final r = List<int>.filled(32, 1);
+            final s = List<int>.filled(32, 2);
+            return base64Encode(
+                [0x30, 0x44, 0x02, 0x20, ...r, 0x02, 0x20, ...s]);
+          case 'getAccountMessageSignature':
+            return base64Encode(utf8.encode('account-signature'));
+        }
+        return null;
+      };
+    }
+
+    test('makes the default decisions without a decisions mutator', () async {
+      final signer = ApproovDefaultMessageSigning();
+      expect(
+          await signer.handleInterceptorFetchTokenResult(
+              _fetchResult(ApproovTokenFetchStatus.UNKNOWN_URL), 'url'),
+          isFalse);
+      expect(
+          () => signer.handleInterceptorFetchTokenResult(
+              _fetchResult(ApproovTokenFetchStatus.MITM_DETECTED), 'url'),
+          throwsA(isA<ApproovNetworkException>()));
+    });
+
+    test('forwards every decision hook to the decisions mutator', () async {
+      final decisions = _RecordingMutator();
+      final signer = ApproovDefaultMessageSigning(decisions);
+      final result = _fetchResult(ApproovTokenFetchStatus.SUCCESS);
+      final snapshot = ApproovRequestSnapshot(
+          requestMethod: 'GET',
+          uri: Uri.parse('https://api.example.com/a'),
+          headers: const {},
+          isURLExcluded: false);
+      await signer.handlePrecheckResult(result);
+      await signer.handleFetchTokenResult(result);
+      await signer.handleFetchSecureStringResult(result, 'fetch', 'key');
+      await signer.handleFetchCustomJWTResult(result);
+      expect(await signer.handleInterceptorShouldProcessRequest(snapshot),
+          isFalse);
+      expect(await signer.handleInterceptorFetchTokenResult(result, 'url'),
+          isFalse);
+      expect(
+          await signer.handleInterceptorHeaderSubstitutionResult(
+              result, 'header'),
+          isFalse);
+      expect(
+          await signer.handleInterceptorQueryParamSubstitutionResult(
+              result, 'key'),
+          isFalse);
+      await signer.handleInterceptorProcessedRequest(
+          null, ApproovRequestMutations());
+      expect(await signer.handlePinningShouldProcessRequest(snapshot), isFalse);
+      expect(decisions.hooks, [
+        'handlePrecheckResult',
+        'handleFetchTokenResult',
+        'handleFetchSecureStringResult',
+        'handleFetchCustomJWTResult',
+        'handleInterceptorShouldProcessRequest',
+        'handleInterceptorFetchTokenResult',
+        'handleInterceptorHeaderSubstitutionResult',
+        'handleInterceptorQueryParamSubstitutionResult',
+        'handleInterceptorProcessedRequest',
+        'handlePinningShouldProcessRequest',
+      ]);
+    });
+
+    test('combined signs with both signatures and no trace ID header',
+        () async {
+      answerSigning();
+      await ApproovService.initialize('test-config');
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning.combined(_NoPinningMutator()));
+      final headers = await send();
+      expect(headers['signature']!.single, startsWith('install=:'));
+      expect(headers['signature']!.single, contains(', account=:'));
+      final input = headers['signature-input']!.single;
+      expect(input, contains('"@method" "@target-uri" "approov-token"'));
+      expect(input, isNot(contains('approov-traceid')));
+      expect(input, contains(';alg="ecdsa-p256-sha256", account=('));
+      expect(input, endsWith(';alg="hmac-sha256"'));
+    });
+
+    test('signs after the processed-request hook of the decisions', () async {
+      answerSigning();
+      await ApproovService.initialize('test-config');
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning(_AddHeaderMutator()).setDefaultFactory(
+              _accountFactory().addOptionalHeaders(['X-Added'])));
+      final headers = await send();
+      expect(headers['signature-input'],
+          ['account=("@method" "x-added");alg="hmac-sha256"']);
+    });
+
+    test('signs nothing without a factory', () async {
+      answerSigning();
+      await ApproovService.initialize('test-config');
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning(_NoPinningMutator()));
+      final headers = await send();
+      expect(headers['signature'], isNull);
+      expect(headers['approov-token'], ['approov-token']);
+    });
+
+    test('a null default factory signs nothing', () async {
+      answerSigning();
+      await ApproovService.initialize('test-config');
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning(_NoPinningMutator())
+              .setDefaultFactory(_accountFactory())
+              .setDefaultFactory(null));
+      final headers = await send();
+      expect(headers['signature'], isNull);
+    });
+
+    test('a host factory is matched without regard to case', () async {
+      answerSigning();
+      await ApproovService.initialize('test-config');
+      final pathFactory = _accountFactory().setBaseParameters(
+          SignatureParameters()..addComponentIdentifier('@path'));
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning(_NoPinningMutator())
+              .setDefaultFactory(_accountFactory())
+              .putHostFactory('LOCALHOST', pathFactory));
+      final headers = await send(host: 'localhost');
+      expect(
+          headers['signature-input'], ['account=("@path");alg="hmac-sha256"']);
+    });
+
+    test('a null host factory removes it', () async {
+      answerSigning();
+      await ApproovService.initialize('test-config');
+      final pathFactory = _accountFactory().setBaseParameters(
+          SignatureParameters()..addComponentIdentifier('@path'));
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning(_NoPinningMutator())
+              .setDefaultFactory(_accountFactory())
+              .putHostFactory('localhost', pathFactory)
+              .putHostFactory('Localhost', null));
+      final headers = await send(host: 'localhost');
+      expect(headers['signature-input'],
+          ['account=("@method");alg="hmac-sha256"']);
+    });
+
+    test('signs nothing for a token fetch without a token', () async {
+      answerSigning();
+      fetchedToken = '';
+      await ApproovService.initialize('test-config');
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning(_NoPinningMutator())
+              .setDefaultFactory(_accountFactory()));
+      final headers = await send();
+      expect(headers['signature'], isNull);
+      expect(calls, isNot(contains('getAccountMessageSignature')));
+    });
+
+    test('an unsupported algorithm aborts the request', () async {
+      answerSigning();
+      await ApproovService.initialize('test-config');
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning(_NoPinningMutator())
+              .setDefaultFactory(_NoAlgFactory(const ['rsa-pss-sha512'])));
+      await expectLater(send(), throwsA(isA<ApproovException>()));
+    });
+
+    test('the signer wins over enableMessageSigning, with a warning once',
+        () async {
+      answerSigning();
+      await ApproovService.initialize('test-config');
+      ApproovService.setServiceMutator(
+          ApproovDefaultMessageSigning(_NoPinningMutator())
+              .setDefaultFactory(_accountFactory()));
+      ApproovService.enableMessageSigning(
+          defaultFactory: _accountFactory().setUseInstallMessageSigning());
+      final first = await send();
+      final second = await send();
+      const expected = ['account=("@method");alg="hmac-sha256"'];
+      expect(first['signature-input'], expected);
+      expect(second['signature-input'], expected);
+      expect(calls.where((call) => call.endsWith('MessageSignature')),
+          ['getAccountMessageSignature', 'getAccountMessageSignature']);
+      expect(logged(Level.warning, 'enableMessageSigning'), hasLength(1));
+    });
+  });
+
   group('signing time', () {
     test('created and expires are taken from the server adjusted time',
         () async {
@@ -638,6 +827,85 @@ class _AddHeaderMutator extends _NoPinningMutator {
   void handleInterceptorProcessedRequest(
       dynamic request, ApproovRequestMutations changes) {
     (request as HttpClientRequest).headers.set('X-Added', 'added');
+  }
+}
+
+// gets a fetch result with the given status
+ApproovTokenFetchResult _fetchResult(ApproovTokenFetchStatus status) {
+  return ApproovTokenFetchResult(
+    tokenFetchStatus: status,
+    token: '',
+    secureString: null,
+    arc: '',
+    rejectionReasons: '',
+    isConfigChanged: false,
+    isForceApplyPins: false,
+    measurementConfig: Uint8List(0),
+    loggableToken: '',
+    traceID: '',
+    requestURL: 'https://api.example.com',
+    useApproovStatusIfNoToken: false,
+  );
+}
+
+// _RecordingMutator records each hook called, and answers false to every decision
+class _RecordingMutator extends ApproovServiceMutator {
+  // the hooks called, in order
+  final hooks = <String>[];
+
+  @override
+  void handlePrecheckResult(ApproovTokenFetchResult approovResults) =>
+      hooks.add('handlePrecheckResult');
+
+  @override
+  void handleFetchTokenResult(ApproovTokenFetchResult approovResults) =>
+      hooks.add('handleFetchTokenResult');
+
+  @override
+  void handleFetchSecureStringResult(ApproovTokenFetchResult approovResults,
+          String operation, String key) =>
+      hooks.add('handleFetchSecureStringResult');
+
+  @override
+  void handleFetchCustomJWTResult(ApproovTokenFetchResult approovResults) =>
+      hooks.add('handleFetchCustomJWTResult');
+
+  @override
+  bool handleInterceptorShouldProcessRequest(ApproovRequestSnapshot request) {
+    hooks.add('handleInterceptorShouldProcessRequest');
+    return false;
+  }
+
+  @override
+  bool handleInterceptorFetchTokenResult(
+      ApproovTokenFetchResult approovResults, String url) {
+    hooks.add('handleInterceptorFetchTokenResult');
+    return false;
+  }
+
+  @override
+  bool handleInterceptorHeaderSubstitutionResult(
+      ApproovTokenFetchResult approovResults, String header) {
+    hooks.add('handleInterceptorHeaderSubstitutionResult');
+    return false;
+  }
+
+  @override
+  bool handleInterceptorQueryParamSubstitutionResult(
+      ApproovTokenFetchResult approovResults, String queryKey) {
+    hooks.add('handleInterceptorQueryParamSubstitutionResult');
+    return false;
+  }
+
+  @override
+  void handleInterceptorProcessedRequest(
+          dynamic request, ApproovRequestMutations changes) =>
+      hooks.add('handleInterceptorProcessedRequest');
+
+  @override
+  bool handlePinningShouldProcessRequest(ApproovRequestSnapshot request) {
+    hooks.add('handlePinningShouldProcessRequest');
+    return false;
   }
 }
 
