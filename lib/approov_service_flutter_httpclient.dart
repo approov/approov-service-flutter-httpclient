@@ -263,6 +263,9 @@ class ApproovService {
   // been logged at warning level
   static bool _signerAndEnabledSigningLogged = false;
 
+  // true once a request made before initialize has been logged at warning level
+  static bool _requestBeforeInitializeLogged = false;
+
   // cached host certificates obtaining from probing the relevant host domains
   static Map<String, List<Uint8List>?> _hostCertificates =
       Map<String, List<Uint8List>?>();
@@ -2382,7 +2385,7 @@ class ApproovService {
       HttpClientRequest request, String url) async {
     final String? bindingHeader = _bindingHeader;
     final String? bindingValue =
-        (bindingHeader != null) ? request.headers.value(bindingHeader) : null;
+        (bindingHeader != null) ? request.headers[bindingHeader]?.last : null;
     if (bindingValue == null) return await _fetchApproovToken(url);
 
     // set the binding value and fetch the token, holding the lock across the two SDK calls only
@@ -3004,7 +3007,12 @@ class ApproovService {
   static Future<bool> _awaitProtectionForRequest() async {
     final initialization = _futureInitialization;
     if (initialization == null) {
-      Log.d("$TAG: request made before initialize, sent without Approov protection");
+      if (!_requestBeforeInitializeLogged) {
+        _requestBeforeInitializeLogged = true;
+        Log.w("$TAG: request made before initialize, sent without Approov protection");
+      } else {
+        Log.d("$TAG: request made before initialize, sent without Approov protection");
+      }
       return false;
     }
     await initialization;

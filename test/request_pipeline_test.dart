@@ -862,17 +862,33 @@ void main() {
         () async {
       await ApproovService.initialize('config');
       ApproovService.setServiceMutator(_NoPinningMutator());
-      ApproovService.setBindingHeader('X-Bind');
+      ApproovService.addSubstitutionHeader('X-Api-Key', null);
+      // a secure string that is not a valid header value cannot be set
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'bad\nvalue',
+      };
 
-      // two values of the binding header cannot be read as one
       final failure = await harness.send('https://api.example.com/path',
           headers: {
-            'X-Bind': ['one', 'two']
+            'X-Api-Key': 'placeholder'
           }).then<Object?>((_) => null, onError: (Object err) => err);
 
       expect(failure.runtimeType, ApproovException);
-      expect((failure as ApproovException).error, isA<HttpException>());
+      expect((failure as ApproovException).error, isNotNull);
       expect(harness.requests, isEmpty);
+    });
+
+    test('the last value of a binding header binds the token', () async {
+      await ApproovService.initialize('config');
+      ApproovService.setBindingHeader('X-Bind');
+
+      expect(
+          await harness.send('https://api.example.com/path', headers: {
+            'X-Bind': ['one', 'two']
+          }),
+          200);
+      expect(harness.fetchBindings.values.single, 'two');
     });
   });
 
