@@ -3,16 +3,20 @@
 // can be exercised without TLS.
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:approov_service_flutter_httpclient/approov_service_flutter_httpclient.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 
 // a request seen by the local server
 class _ServerRequest {
-  _ServerRequest(this.uri, this.headers);
+  _ServerRequest(this.method, this.host, this.uri, this.headers);
 
+  final String method;
+  final String? host;
   final Uri uri;
   final Map<String, List<String>> headers;
 
@@ -48,6 +52,12 @@ class _Harness {
   // the certificates returned by the host certificate probe, or null for a probe error
   List<Uint8List>? certificates = <Uint8List>[];
 
+  // the hosts whose certificate probe fails
+  final Set<String> unprobedHosts = <String>{};
+
+  // the redirects the local server answers, as status and location, by host and path with any query
+  final Map<String, (int, String)> redirects = {};
+
   // the requests seen by the local server
   final List<_ServerRequest> requests = <_ServerRequest>[];
 
@@ -72,10 +82,19 @@ class _Harness {
       request.headers.forEach((name, values) {
         headers[name.toLowerCase()] = List<String>.from(values);
       });
-      requests.add(_ServerRequest(request.uri, headers));
+      final host = request.headers.host;
+      requests.add(_ServerRequest(request.method, host, request.uri, headers));
       await request.drain<void>();
-      request.response.statusCode = 200;
-      request.response.write('ok');
+      final redirect =
+          redirects['$host${request.uri}'] ?? redirects['$host${request.uri.path}'];
+      if (redirect != null) {
+        request.response.statusCode = redirect.$1;
+        request.response.headers.set(HttpHeaders.locationHeader, redirect.$2);
+        request.response.write('moved');
+      } else {
+        request.response.statusCode = 200;
+        request.response.write('ok');
+      }
       await request.response.close();
     });
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -92,6 +111,9 @@ class _Harness {
     await _subscription.cancel();
     await _server.close(force: true);
   }
+
+  // the port of the local server
+  int get port => _server.port;
 
   // the methods of the platform calls made
   List<String> get methods => calls.map((call) => call.method).toList();
@@ -115,6 +137,17 @@ class _Harness {
       {Map<String, Object> headers = const {},
       String method = 'GET',
       ApproovHttpClient? using}) async {
+    final response =
+        await fetch(url, headers: headers, method: method, using: using);
+    return response.statusCode;
+  }
+
+  // sends a request, after any configuration of it, and returns the drained response
+  Future<HttpClientResponse> fetch(String url,
+      {Map<String, Object> headers = const {},
+      String method = 'GET',
+      ApproovHttpClient? using,
+      void Function(HttpClientRequest request)? configure}) async {
     final client = using ?? this.client();
     try {
       final request = await client.openUrl(method, Uri.parse(url));
@@ -127,13 +160,19 @@ class _Harness {
           request.headers.set(name, value);
         }
       });
+      if (configure != null) configure(request);
       final response = await request.close();
       await response.drain<void>();
-      return response.statusCode;
+      return response;
     } finally {
       if (using == null) client.close();
     }
   }
+
+  // the URLs a token was fetched for, in order
+  List<String> get fetchedURLs => argumentsOf('fetchApproovToken')
+      .map((args) => args['url'] as String)
+      .toList();
 
   Future<void> _deliver(String transactionID, Map<String, Object?> result) {
     return TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -177,7 +216,8 @@ class _Harness {
             secureStrings[key] ?? {'TokenFetchStatus': 'UNKNOWN_KEY'});
         return null;
       case 'fetchHostCertificates':
-        final certs = certificates;
+        final probedHost = Uri.parse(args['url'] as String).host;
+        final certs = unprobedHosts.contains(probedHost) ? null : certificates;
         await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .handlePlatformMessage(
           fgChannel.name,
@@ -189,6 +229,8 @@ class _Harness {
           null,
         );
         return null;
+      case 'getAccountMessageSignature':
+        return base64Encode(utf8.encode('account-signature'));
       case 'isApproovEnabled':
       case 'isInitialized':
         return true;
@@ -259,6 +301,31 @@ class _ThrowingMutator extends ApproovServiceMutator {
   @override
   bool handlePinningShouldProcessRequest(ApproovRequestSnapshot request) {
     return false;
+  }
+}
+
+// a mutator that records the URL of each request it decides on, and aborts on a token fetch for a URL
+// that ends with the given path
+class _RecordingMutator extends ApproovServiceMutator {
+  _RecordingMutator({this.abortPath});
+
+  final String? abortPath;
+  final List<Uri> seen = <Uri>[];
+
+  @override
+  bool handleInterceptorShouldProcessRequest(ApproovRequestSnapshot request) {
+    seen.add(request.uri);
+    return super.handleInterceptorShouldProcessRequest(request) as bool;
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorFetchTokenResult(
+      ApproovTokenFetchResult approovResults, String url) {
+    final path = abortPath;
+    if ((path != null) && url.endsWith(path)) {
+      throw StateError('abort $url');
+    }
+    return super.handleInterceptorFetchTokenResult(approovResults, url);
   }
 }
 
@@ -762,4 +829,322 @@ void main() {
       expect(harness.requests, isEmpty);
     });
   });
+
+  group('redirects', () {
+    setUp(() async {
+      await ApproovService.initialize('config');
+    });
+
+    test('each hop fetches its own token for its target URL', () async {
+      harness.tokenResults['https://api.example.com/start'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'token-1',
+        'TraceID': 'trace-1',
+      };
+      harness.tokenResults['https://api.example.com/end'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'token-2',
+        'TraceID': 'trace-2',
+      };
+      ApproovService.enableMessageSigning(defaultFactory: _accountFactory());
+      harness.redirects['api.example.com/start'] =
+          (302, 'https://api.example.com/end');
+
+      final response = await harness.fetch('https://api.example.com/start');
+
+      expect(response.statusCode, 200);
+      expect(harness.fetchedURLs, contains('https://api.example.com/end'));
+      final hop = harness.requests[1];
+      expect(hop.uri.path, '/end');
+      expect(hop.headers['approov-token'], ['token-2']);
+      expect(hop.headers['approov-traceid'], ['trace-2']);
+      expect(hop.headers['signature'], hasLength(1));
+      expect(hop.headers['signature-input'], hasLength(1));
+    });
+
+    test('a hop to a host not added to Approov gets no Approov header',
+        () async {
+      harness.tokenResults['https://other.example.com/end'] = {
+        'TokenFetchStatus': 'UNKNOWN_URL',
+      };
+      ApproovService.enableMessageSigning(defaultFactory: _accountFactory());
+      harness.redirects['api.example.com/start'] =
+          (307, 'https://other.example.com/end');
+
+      expect(await harness.send('https://api.example.com/start'), 200);
+
+      final first = harness.requests[0];
+      expect(first.header('Approov-Token'), 'approov-token');
+      expect(first.header('Signature'), isNotNull);
+      final hop = harness.requests[1];
+      expect(hop.host, 'other.example.com');
+      expect(hop.header('Approov-Token'), isNull);
+      expect(hop.header('Approov-TraceID'), isNull);
+      expect(hop.header('Signature'), isNull);
+      expect(hop.header('Signature-Input'), isNull);
+    });
+
+    test('credentials are kept on the same host and dropped on another',
+        () async {
+      harness.tokenResults['https://other.example.com/end'] = {
+        'TokenFetchStatus': 'UNKNOWN_URL',
+      };
+      harness.redirects['api.example.com/dir/start'] = (301, 'next');
+      harness.redirects['api.example.com/dir/next'] =
+          (302, 'https://other.example.com/end');
+
+      final response = await harness.fetch('https://api.example.com/dir/start',
+          headers: {
+            'Authorization': 'Bearer user',
+            'Cookie': 'session=1',
+            'X-Custom': 'kept',
+          });
+
+      expect(response.statusCode, 200);
+      expect(harness.requests, hasLength(3));
+      final sameHost = harness.requests[1];
+      expect(sameHost.uri.path, '/dir/next');
+      expect(sameHost.header('Authorization'), 'Bearer user');
+      expect(sameHost.header('Cookie'), 'session=1');
+      final otherHost = harness.requests[2];
+      expect(otherHost.header('Authorization'), isNull);
+      expect(otherHost.header('Cookie'), isNull);
+      expect(otherHost.header('X-Custom'), 'kept');
+
+      // the hops followed are listed with the location the server wrote
+      final redirects = response.redirects
+          .map((info) => [info.statusCode, info.method, '${info.location}'])
+          .toList();
+      expect(redirects, [
+        [301, 'GET', 'next'],
+        [302, 'GET', 'https://other.example.com/end'],
+      ]);
+    });
+
+    test('a secure string header is substituted again for a protected target',
+        () async {
+      ApproovService.addSubstitutionHeader('X-Api-Key', 'Key ');
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+      harness.redirects['api.example.com/start'] = (302, '/end');
+
+      expect(
+          await harness.send('https://api.example.com/start',
+              headers: {'X-Api-Key': 'Key placeholder'}),
+          200);
+
+      expect(harness.requests[0].header('X-Api-Key'), 'Key real-secret');
+      expect(harness.requests[1].header('X-Api-Key'), 'Key real-secret');
+      expect(harness.methods.where((method) => method == 'fetchSecureString'),
+          hasLength(2));
+    });
+
+    test('a secure string header placeholder is restored for an unknown target',
+        () async {
+      ApproovService.addSubstitutionHeader('X-Api-Key', 'Key ');
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+      harness.tokenResults['https://other.example.com/end'] = {
+        'TokenFetchStatus': 'UNKNOWN_URL',
+      };
+      harness.redirects['api.example.com/start'] =
+          (302, 'https://other.example.com/end');
+
+      expect(
+          await harness.send('https://api.example.com/start',
+              headers: {'X-Api-Key': 'Key placeholder'}),
+          200);
+
+      expect(harness.requests[0].header('X-Api-Key'), 'Key real-secret');
+      expect(harness.requests[1].header('X-Api-Key'), 'Key placeholder');
+    });
+
+    test('a 303 to a POST is followed with a GET and no body', () async {
+      harness.redirects['api.example.com/start'] = (303, '/end');
+
+      final response = await harness.fetch('https://api.example.com/start',
+          method: 'POST', configure: (request) => request.write('body'));
+
+      expect(response.statusCode, 200);
+      expect(harness.requests[0].method, 'POST');
+      expect(harness.requests[1].method, 'GET');
+      expect(harness.requests[1].header('Content-Length'), isNull);
+      expect(response.redirects.single.method, 'GET');
+    });
+
+    test('a 302 to a POST is returned unchanged', () async {
+      harness.redirects['api.example.com/start'] = (302, '/end');
+
+      expect(
+          await harness.send('https://api.example.com/start', method: 'POST'),
+          302);
+      expect(harness.requests, hasLength(1));
+    });
+
+    test('maxRedirects limits the hops followed', () async {
+      harness.redirects['api.example.com/start'] = (302, '/a');
+      harness.redirects['api.example.com/a'] = (302, '/b');
+
+      final failure = await harness
+          .fetch('https://api.example.com/start',
+              configure: (request) => request.maxRedirects = 1)
+          .then<Object?>((_) => null, onError: (Object err) => err);
+
+      expect(failure, isA<RedirectException>());
+      final exception = failure as RedirectException;
+      expect(exception.message, 'Redirect limit exceeded');
+      expect(exception.redirects, hasLength(1));
+      expect(harness.requests, hasLength(2));
+    });
+
+    test('a redirect is returned unchanged when followRedirects is false',
+        () async {
+      harness.redirects['api.example.com/start'] = (302, '/end');
+
+      final response = await harness.fetch('https://api.example.com/start',
+          configure: (request) => request.followRedirects = false);
+
+      expect(response.statusCode, 302);
+      expect(response.headers.value(HttpHeaders.locationHeader), '/end');
+      expect(response.isRedirect, isTrue);
+      expect(response.redirects, isEmpty);
+      expect(harness.requests, hasLength(1));
+    });
+
+    test('a relative location is resolved against the URL the app wrote',
+        () async {
+      ApproovService.addSubstitutionQueryParam('key');
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+      harness.redirects['api.example.com/start?key=real-secret'] =
+          (302, '#done');
+
+      expect(await harness.send('https://api.example.com/start?key=placeholder'),
+          200);
+
+      expect(harness.requests[0].uri.query, 'key=real-secret');
+      expect(harness.requests[1].uri.query, 'key=placeholder');
+    });
+
+    test('a query parameter of the target is not substituted', () async {
+      ApproovService.addSubstitutionQueryParam('key');
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+      harness.redirects['api.example.com/start'] =
+          (302, 'https://api.example.com/end?key=placeholder');
+
+      expect(await harness.send('https://api.example.com/start'), 200);
+
+      expect(harness.requests[1].uri.query, 'key=placeholder');
+      expect(harness.methods, isNot(contains('fetchSecureString')));
+    });
+
+    test('a target that cannot be pinned fails the request', () async {
+      harness.pins = {
+        'api.example.com': <String>[],
+        'api2.example.com': <String>[],
+      };
+      harness.unprobedHosts.add('api2.example.com');
+      harness.redirects['api.example.com/start'] =
+          (302, 'https://api2.example.com/end');
+
+      // the client that makes no connection is created with the ApproovHttpClient, so it is kept off the
+      // network here
+      final client = HttpOverrides.runWithHttpOverrides(
+          () => harness.client(), _NoNetworkOverrides());
+      addTearDown(client.close);
+      final failure = await harness
+          .send('https://api.example.com/start', using: client)
+          .then<Object?>((_) => null, onError: (Object err) => err);
+
+      expect(failure, isA<SocketException>());
+      expect(harness.requests, hasLength(1));
+      expect(harness.argumentsOf('fetchHostCertificates').map((args) => args['url']),
+          contains('https://api2.example.com/'));
+    });
+
+    test('a hop uses the service mutator the request was opened with',
+        () async {
+      final opened = _RecordingMutator();
+      final later = _RecordingMutator();
+      ApproovService.setServiceMutator(opened);
+      harness.redirects['api.example.com/start'] = (302, '/end');
+
+      expect(
+          (await harness.fetch('https://api.example.com/start',
+                  configure: (_) => ApproovService.setServiceMutator(later)))
+              .statusCode,
+          200);
+
+      expect(opened.seen.map((uri) => uri.path), ['/start', '/end']);
+      expect(later.seen, isEmpty);
+    });
+
+    test('a failure while a hop is processed fails the request', () async {
+      ApproovService.setServiceMutator(_RecordingMutator(abortPath: '/end'));
+      harness.redirects['api.example.com/start'] = (302, '/end');
+
+      final failure = await harness
+          .send('https://api.example.com/start')
+          .then<Object?>((_) => null, onError: (Object err) => err);
+
+      expect(failure, isA<ApproovException>());
+      expect((failure as ApproovException).error, isA<StateError>());
+      expect(harness.requests, hasLength(1));
+    });
+
+    test('ApproovClient follows a redirect with a token for the target',
+        () async {
+      final base = 'http://127.0.0.1:${harness.port}';
+      harness.tokenResults['$base/start'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'token-1',
+      };
+      harness.tokenResults['$base/end'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'token-2',
+      };
+      harness.redirects['127.0.0.1/start'] = (302, '/end');
+      final client = ApproovClient();
+      addTearDown(client.close);
+
+      final response = await client.get(Uri.parse('$base/start'));
+
+      expect(response.statusCode, 200);
+      expect(harness.requests[0].headers['approov-token'], ['token-1']);
+      expect(harness.requests[1].headers['approov-token'], ['token-2']);
+      expect(harness.fetchedURLs, contains('$base/end'));
+    });
+
+    test('ApproovClient returns a redirect when followRedirects is false',
+        () async {
+      final base = 'http://127.0.0.1:${harness.port}';
+      harness.redirects['127.0.0.1/start'] = (302, '/end');
+      final client = ApproovClient();
+      addTearDown(client.close);
+
+      final request = http.Request('GET', Uri.parse('$base/start'))
+        ..followRedirects = false;
+      final response = await client.send(request);
+      await response.stream.drain<void>();
+
+      expect(response.statusCode, 302);
+      expect(harness.requests, hasLength(1));
+    });
+  });
+}
+
+// a factory that signs the method with the account key
+SignatureParametersFactory _accountFactory() {
+  return SignatureParametersFactory()
+      .setBaseParameters(SignatureParameters()..addComponentIdentifier('@method'))
+      .setUseAccountMessageSigning();
 }
