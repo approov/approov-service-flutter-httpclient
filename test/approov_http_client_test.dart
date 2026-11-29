@@ -282,7 +282,7 @@ void main() {
   test('service layer omits trace header when disabled', () {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovTraceIDHeader(null);
+    ApproovService.setTraceIDHeader(null);
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
       headers,
@@ -299,7 +299,7 @@ void main() {
   test('null token prefix is treated as no prefix', () {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('X-Approov-Token', null);
+    ApproovService.setTokenHeader('X-Approov-Token', null);
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
       headers,
@@ -317,7 +317,7 @@ void main() {
     // the empty token header is the evidence that Approov processing occurred
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('Approov-Token', null);
+    ApproovService.setTokenHeader('Approov-Token', null);
     expect(ApproovService.getUseApproovStatusIfNoToken(), isFalse);
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
@@ -333,7 +333,7 @@ void main() {
   test('NO_APPROOV_SERVICE sends the prefix with an empty token', () async {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('Approov-Token', 'Bearer ');
+    ApproovService.setTokenHeader('Approov-Token', 'Bearer ');
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
       headers,
@@ -348,7 +348,7 @@ void main() {
   test('NO_APPROOV_SERVICE carries the status when the fallback is enabled', () async {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('Approov-Token', 'Bearer ');
+    ApproovService.setTokenHeader('Approov-Token', 'Bearer ');
     ApproovService.setUseApproovStatusIfNoToken(true);
     addTearDown(() => ApproovService.setUseApproovStatusIfNoToken(false));
 
@@ -369,7 +369,7 @@ void main() {
   test('MITM_DETECTED sends the status only when the flag is on', () async {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('Approov-Token', null);
+    ApproovService.setTokenHeader('Approov-Token', null);
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
       headers,

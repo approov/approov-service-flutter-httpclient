@@ -258,7 +258,7 @@ void main() {
         'Token': 'approov-token',
         'TraceID': 'trace-1',
       };
-      ApproovService.setApproovHeader('Authorization', 'Bearer ');
+      ApproovService.setTokenHeader('Authorization', 'Bearer ');
 
       expect(await harness.send('https://api.example.com/path'), 200);
 
@@ -318,7 +318,7 @@ void main() {
         () async {
       harness.tokenResults['*'] = {'TokenFetchStatus': 'REJECTED'};
       ApproovService.setServiceMutator(ApproovServiceMutator.ALWAYS_PROCEED);
-      ApproovService.setApproovHeader('Authorization', 'Bearer ');
+      ApproovService.setTokenHeader('Authorization', 'Bearer ');
 
       expect(await harness.send('https://api.example.com/path'), 200);
 

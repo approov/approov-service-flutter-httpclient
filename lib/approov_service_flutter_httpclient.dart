@@ -61,8 +61,18 @@ export 'src/request_mutator.dart'
 /// - [OFF]: disables all package logging output.
 /// - [ERROR]: logs only errors.
 /// - [WARNING]: logs warnings and errors.
-/// - [TRACE]: enables detailed service-layer tracing.
-enum ApproovLogLevel { OFF, ERROR, WARNING, TRACE }
+/// - [INFO]: logs information, warnings and errors.
+/// - [DEBUG]: logs everything, including the loggable token of each token fetch.
+/// - [TRACE]: the same as [DEBUG].
+enum ApproovLogLevel {
+  OFF,
+  ERROR,
+  WARNING,
+  INFO,
+  DEBUG,
+  @Deprecated('Use DEBUG')
+  TRACE
+}
 
 ApproovLogLevel _approovLoggingLevel = ApproovLogLevel.WARNING;
 
@@ -76,6 +86,10 @@ class _ApproovLogFilter extends LogFilter {
         return event.level.index >= Level.error.index;
       case ApproovLogLevel.WARNING:
         return event.level.index >= Level.warning.index;
+      case ApproovLogLevel.INFO:
+        return event.level.index >= Level.info.index;
+      case ApproovLogLevel.DEBUG:
+      // ignore: deprecated_member_use_from_same_package
       case ApproovLogLevel.TRACE:
         return true;
     }
@@ -850,10 +864,11 @@ class ApproovService {
     );
   }
 
-  /// Sets service-layer logging level.
+  /// Sets service-layer logging level, which is WARNING by default.
   ///
-  /// This controls all logging emitted by this package. Set [ApproovLogLevel.TRACE]
-  /// when collecting diagnostics for customer issues.
+  /// This controls all logging emitted by this package. Set [ApproovLogLevel.DEBUG] when collecting
+  /// diagnostics. Note that DEBUG logs the loggable token of each token fetch, which carries the
+  /// device ID.
   ///
   /// @param level is the desired service-layer logging level
   static void setLoggingLevel(ApproovLogLevel level) {
@@ -896,29 +911,76 @@ class ApproovService {
     }
   }
 
-  /// Sets the header that the Approov token is added on, as well as an optional
-  /// prefix String (such as "Bearer "). By default the token is provided on
-  /// "Approov-Token" with no prefix.
+  /// Sets the header that the Approov token is added on, as well as an optional prefix String (such as
+  /// "Bearer "). By default the token is provided on "Approov-Token" with no prefix. Note that if no token
+  /// could be obtained and the service mutator lets the request proceed, then the header is sent with an
+  /// empty token after the prefix, or with the token fetch status if setUseApproovStatusIfNoToken is
+  /// enabled.
   ///
   /// @param header is the header to place the Approov token on
   /// @param prefix is any prefix String for the Approov token header, or null for no prefix
-  static void setApproovHeader(String header, String? prefix) {
-    Log.d("$TAG: setApproovHeader $header $prefix");
+  static void setTokenHeader(String header, String? prefix) {
+    Log.d("$TAG: setTokenHeader $header, $prefix");
     _approovTokenHeader = header;
-    _approovTokenPrefix = prefix ?? "";
+    _approovTokenPrefix = prefix ?? APPROOV_TOKEN_PREFIX;
   }
 
-  /// Sets the header that receives any Approov TraceID value provided by the SDK. Passing null disables adding the header.
+  /// Gets the header that is used to add the Approov token.
   ///
-  /// @param header is the header to carry the Approov TraceID, or null to disable
-  static void setApproovTraceIDHeader(String? header) {
-    Log.d("$TAG: setApproovTraceIDHeader $header");
+  /// @return the header used for the Approov token
+  static String getTokenHeader() {
+    return _approovTokenHeader;
+  }
+
+  /// Gets the prefix that is added before the Approov token in the header.
+  ///
+  /// @return the prefix added before the Approov token
+  static String getTokenPrefix() {
+    return _approovTokenPrefix;
+  }
+
+  /// Sets the header that any Approov TraceID value provided by the SDK is added on. By default the
+  /// TraceID is provided on "Approov-TraceID" if one is available.
+  ///
+  /// @param header is the header to place the Approov TraceID on, or null to disable the header
+  static void setTraceIDHeader(String? header) {
+    Log.d("$TAG: setTraceIDHeader $header");
     _approovTraceIDHeader = header;
   }
 
-  /// Gets the header used to carry the Approov TraceID, or null if disabled.
-  static String? getApproovTraceIDHeader() {
+  /// Gets the header that is used to add the Approov TraceID.
+  ///
+  /// @return the header used for the Approov TraceID, or null if disabled
+  static String? getTraceIDHeader() {
     return _approovTraceIDHeader;
+  }
+
+  /// Sets the header that the Approov token is added on, as well as an optional prefix String.
+  /// Deprecated: use setTokenHeader instead.
+  ///
+  /// @param header is the header to place the Approov token on
+  /// @param prefix is any prefix String for the Approov token header, or null for no prefix
+  @Deprecated('Use setTokenHeader')
+  static void setApproovHeader(String header, String? prefix) {
+    setTokenHeader(header, prefix);
+  }
+
+  /// Sets the header that any Approov TraceID value is added on. Deprecated: use setTraceIDHeader
+  /// instead.
+  ///
+  /// @param header is the header to carry the Approov TraceID, or null to disable
+  @Deprecated('Use setTraceIDHeader')
+  static void setApproovTraceIDHeader(String? header) {
+    setTraceIDHeader(header);
+  }
+
+  /// Gets the header used to carry the Approov TraceID, or null if disabled. Deprecated: use
+  /// getTraceIDHeader instead.
+  ///
+  /// @return the header used for the Approov TraceID, or null if disabled
+  @Deprecated('Use getTraceIDHeader')
+  static String? getApproovTraceIDHeader() {
+    return getTraceIDHeader();
   }
 
   /// Enables automatic message signing for outgoing requests. The Approov SDK provides the signing key after a
@@ -1172,6 +1234,48 @@ class ApproovService {
     }
   }
 
+  /// Determines if the ApproovService is enabled, which is true once any initialize has succeeded,
+  /// including bypass mode with an empty configuration. This is the same as [isInitialized].
+  ///
+  /// @return true if the service has been enabled by a successful initialize, false otherwise
+  static Future<bool> isApproovServiceEnabled() {
+    return isInitialized();
+  }
+
+  /// Determines if Approov protection is enabled, which is true once the Approov SDK has been initialized
+  /// with a non-empty configuration. It is false before initialization and in bypass mode. This is the
+  /// same as [isApproovEnabled].
+  ///
+  /// @return true if the Approov SDK is initialized and requests are protected, false otherwise
+  static Future<bool> isApproovProtectionEnabled() {
+    return isApproovEnabled();
+  }
+
+  /// Sets an install attributes token to be sent to the server and associated with this particular app
+  /// installation for future Approov token fetches. The token must be signed, within its expiry time and
+  /// bound to the correct device ID for it to be accepted by the server. Calling this method ensures that
+  /// the next call to fetch an Approov token will not use a cached version, so that this information can
+  /// be transmitted to the server.
+  ///
+  /// @param attrs is the signed JWT holding the new install attributes
+  /// @throws ApproovException if the attrs parameter is invalid, or if Approov protection is not enabled
+  static Future<void> setInstallAttributes(String attrs) async {
+    Log.d("$TAG: setInstallAttributes");
+    await _requireInitialized();
+    if (!_isApproovActive) {
+      // bypass mode: there is no active Approov SDK instance to accept the install attributes
+      throw ApproovException("setInstallAttributes: Approov is not enabled");
+    }
+    final Map<String, dynamic> arguments = <String, dynamic>{
+      "attrs": attrs,
+    };
+    try {
+      await _invokeFgMethod('setInstallAttrsInToken', arguments);
+    } catch (err) {
+      throw ApproovException("setInstallAttributes: $err", error: err);
+    }
+  }
+
   /// Returns whether the Approov service layer has been initialized. This is true
   /// even when initialized in bypass mode with an empty configuration string - it
   /// does not indicate that Approov protection is actually active. Use
@@ -1370,32 +1474,32 @@ class ApproovService {
     // fetch the Approov token
     ApproovTokenFetchResult fetchResult = await _fetchApproovToken(url);
     String isolate = _isRootIsolate ? "root" : "background";
-    Log.d("$TAG: $isolate fetchToken for $url: ${fetchResult.loggableToken}");
+    Log.d(
+        "$TAG: $isolate fetchToken for ${approovLoggableURL(url)}: ${fetchResult.loggableToken}");
 
     await _invokeMutator("handleFetchTokenResult",
         (mutator) => mutator.handleFetchTokenResult(fetchResult));
     return fetchResult.token;
   }
 
-  /// Gets the signature for the given message. This uses an account specific message signing key that is
-  /// transmitted to the SDK after a successful token fetch if the facility is enabled for the account and
-  /// the token is received from the primary (rather than failover) Approov cloud. Note
-  /// that if the attestation failed then the signing key provided is actually random so that the
-  /// signature will be incorrect. An Approov token should always be included in the message
-  /// being signed and sent alongside this signature to prevent replay attacks.
+  /// Gets the signature for the given message using the account message signing key. Deprecated: use
+  /// getAccountMessageSignature instead.
   ///
-  /// @param the message for which to et the signature
-  /// @return base64 encoded signature of the message, or null if no signing key is available
+  /// @param message is the message whose content is to be signed
+  /// @return base64 encoded signature of the message
   /// @throws ApproovException if there was a problem
-  static Future<String> getMessageSignature(String message) async {
-    Log.d("$TAG: getMessageSignature");
-    await _requireInitialized();
-    if (!_isApproovActive) {
-      // Bypass mode (empty initial config): there is no active Approov SDK
-      // instance to provide a signing key, so reject rather than forwarding
-      // a doomed call to the platform channel.
-      throw ApproovException("Approov is not enabled");
-    }
+  @Deprecated('Use getAccountMessageSignature')
+  static Future<String> getMessageSignature(String message) {
+    return getAccountMessageSignature(message);
+  }
+
+  /// Gets the account message signature from a platform layer that has no getAccountMessageSignature
+  /// method.
+  ///
+  /// @param message is the message whose content is to be signed
+  /// @return base64 encoded signature of the message
+  /// @throws ApproovException if there was a problem
+  static Future<String> _getLegacyMessageSignature(String message) async {
     final Map<String, dynamic> arguments = <String, dynamic>{
       "message": message,
     };
@@ -1404,21 +1508,24 @@ class ApproovService {
           await _invokeFgMethod('getMessageSignature', arguments);
       return messageSignature;
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
-  /// Gets the signature for the given message using the account message signing key. This is a
-  /// convenience alias for [getMessageSignature] that mirrors the native SDK naming and may provide
-  /// clearer intent when working alongside install message signing.
+  /// Gets the signature for the given message using the account message signing key. This key is
+  /// transmitted to the SDK after a successful token fetch if the facility is enabled for the account.
+  /// Note that if the attestation failed then the signing key provided is actually random so that the
+  /// signature will be incorrect. An Approov token should always be included in the message being signed
+  /// and sent alongside this signature to prevent replay attacks.
+  ///
+  /// @param message is the message whose content is to be signed
+  /// @return base64 encoded signature of the message
+  /// @throws ApproovException if there was a problem
   static Future<String> getAccountMessageSignature(String message) async {
     Log.d("$TAG: getAccountMessageSignature");
     await _requireInitialized();
     if (!_isApproovActive) {
-      // Bypass mode (empty initial config): reject here, before either
-      // branch below is reached - this guard is independent of
-      // getMessageSignature's own guard (it must fire before the
-      // MissingPluginException fallback would otherwise delegate to it).
+      // bypass mode: there is no active Approov SDK instance to provide a signing key
       throw ApproovException("Approov is not enabled");
     }
     final Map<String, dynamic> arguments = <String, dynamic>{
@@ -1427,7 +1534,7 @@ class ApproovService {
     try {
       return await _invokeFgMethod('getAccountMessageSignature', arguments);
     } on MissingPluginException {
-      return await getMessageSignature(message);
+      return await _getLegacyMessageSignature(message);
     } catch (err) {
       throw ApproovException('$err');
     }
@@ -2559,7 +2666,8 @@ class ApproovService {
       // certificates are not cached so we need to fetch them
       await _requireInitialized();
       String isolate = _isRootIsolate ? "root" : "background";
-      Log.d("$TAG: $isolate fetching host certificates for ${url}");
+      Log.d(
+          "$TAG: $isolate fetching host certificates for ${approovLoggableURL(url.toString())}");
       try {
         // setup a Completer for the transaction ID we are going to use
         Completer<dynamic> completer = new Completer<dynamic>();
@@ -3325,7 +3433,8 @@ class ApproovHttpClient implements HttpClient {
     // get the fetched certificates and just force a no connection if they couldn't be obtained
     List<Uint8List>? hostCerts = await futureHostCerts;
     if (hostCerts == null) {
-      Log.d("$TAG: $isolate cannot get certificates by probing $url");
+      Log.d(
+          "$TAG: $isolate cannot get certificates by probing ${approovLoggableURL(url.toString())}");
       return null;
     }
 

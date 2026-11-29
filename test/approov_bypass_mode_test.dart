@@ -278,7 +278,7 @@ void main() {
     };
 
     await ApproovService.initialize('real-config', 'test-protected');
-    ApproovService.setApproovHeader('X-Custom-Token', 'Bearer ');
+    ApproovService.setTokenHeader('X-Custom-Token', 'Bearer ');
     ApproovService.setBindingHeader('Authorization');
     ApproovService.addSubstitutionHeader('X-Api-Key', '');
     ApproovService.setUseApproovStatusIfNoToken(true);
@@ -303,7 +303,7 @@ void main() {
     bgHandler = (call) async => null;
 
     await ApproovService.initialize('real-config', null);
-    ApproovService.setApproovHeader('X-Custom-Token', 'Bearer ');
+    ApproovService.setTokenHeader('X-Custom-Token', 'Bearer ');
     ApproovService.setBindingHeader('Authorization');
 
     await ApproovService.initialize('real-config', null);
@@ -439,8 +439,8 @@ void main() {
       () async {
     final mutator = _AlwaysAllowMutator();
     ApproovService.setServiceMutator(mutator);
-    ApproovService.setApproovHeader('Custom-Approov', 'Bearer ');
-    ApproovService.setApproovTraceIDHeader(null);
+    ApproovService.setTokenHeader('Custom-Approov', 'Bearer ');
+    ApproovService.setTraceIDHeader(null);
     ApproovService.setUseApproovStatusIfNoToken(true);
     ApproovService.setBindingHeader('Authorization');
     ApproovService.addSubstitutionHeader('X-Secret', null);
@@ -452,7 +452,7 @@ void main() {
 
     expect(ApproovService.getServiceMutator(),
         same(ApproovServiceMutator.DEFAULT));
-    expect(ApproovService.getApproovTraceIDHeader(), 'Approov-TraceID');
+    expect(ApproovService.getTraceIDHeader(), 'Approov-TraceID');
     expect(ApproovService.getUseApproovStatusIfNoToken(), false);
     expect(ApproovService.messageSigningForTesting(), isNull);
 
@@ -1230,7 +1230,9 @@ void main() {
       final bgCalls = <MethodCall>[];
       fgHandler = (call) async {
         fgCalls.add(call);
-        if (call.method == 'getMessageSignature') return 'base64-signature';
+        if (call.method == 'getAccountMessageSignature') {
+          return 'base64-signature';
+        }
         return null;
       };
       bgHandler = (call) async {
@@ -1243,12 +1245,13 @@ void main() {
       fgCalls.clear();
       bgCalls.clear();
 
+      // ignore: deprecated_member_use_from_same_package
       final signature =
           await ApproovService.getMessageSignature('hello-message');
 
       expect(
         fgCalls.map((c) => c.method),
-        contains('getMessageSignature'),
+        contains('getAccountMessageSignature'),
         reason: 'a real configuration must still reach the platform channel '
             'for getMessageSignature - the bypass-mode guard must not '
             'misfire while a genuine initialization is settled (the C1 '
