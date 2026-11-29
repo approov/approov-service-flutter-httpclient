@@ -511,15 +511,29 @@ static BOOL ApproovHttpClientIsEnabled(void) {
     } else if ([@"getDeviceID" isEqualToString:call.method]) {
         result([Approov getDeviceID]);
     } else if ([@"getServerAdjustedCurrentTimeMS" isEqualToString:call.method]) {
-        result(@([Approov getServerAdjustedCurrentTimeMS]));
+        @try {
+            result(@([Approov getServerAdjustedCurrentTimeMS]));
+        }
+        @catch (NSException *exception) {
+            result([FlutterError errorWithCode:@"Approov.getServerAdjustedCurrentTimeMS"
+                                       message:exception.reason
+                                       details:nil]);
+        }
     } else if ([@"getPins" isEqualToString:call.method]) {
         result([Approov getPins:call.arguments[@"pinType"]]);
     } else if ([@"setDataHashInToken" isEqualToString:call.method]) {
         [Approov setDataHashInToken:call.arguments[@"data"]];
         result(nil);
     } else if ([@"setInstallAttrsInToken" isEqualToString:call.method]) {
-        [Approov setInstallAttrsInToken:call.arguments[@"attrs"]];
-        result(nil);
+        @try {
+            [Approov setInstallAttrsInToken:call.arguments[@"attrs"]];
+            result(nil);
+        }
+        @catch (NSException *exception) {
+            result([FlutterError errorWithCode:@"Approov.setInstallAttrsInToken"
+                                       message:exception.reason
+                                       details:nil]);
+        }
     } else if ([@"setDevKey" isEqualToString:call.method]) {
         [Approov setDevKey:call.arguments[@"devKey"]];
         result(nil);
@@ -555,8 +569,15 @@ static BOOL ApproovHttpClientIsEnabled(void) {
                                        details:nil]);
         }
     } else if ([@"setUserProperty" isEqualToString:call.method]) {
-        [Approov setUserProperty:call.arguments[@"property"]];
-        result(nil);
+        @try {
+            [Approov setUserProperty:call.arguments[@"property"]];
+            result(nil);
+        }
+        @catch (NSException *exception) {
+            result([FlutterError errorWithCode:@"Approov.setUserProperty"
+                                       message:exception.reason
+                                       details:nil]);
+        }
     } else if ([@"fetchHostCertificates" isEqualToString:call.method]) {
         NSString *urlString = call.arguments[@"url"];
         NSURL *url = [NSURL URLWithString:urlString];
