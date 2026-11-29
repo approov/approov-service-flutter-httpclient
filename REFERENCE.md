@@ -51,13 +51,9 @@ rejected.
 
 ### Re-initialization and the `comment` argument
 
-The `comment` participates in the native SDK's already-initialized matching, alongside the
-configuration string. A repeat call with the same config is accepted only when the comment is
-**identical to the one used at first initialization** (commonly `null`), or starts with `reinit`.
-Any other comment - including swapping `null` for `""` - is reported by the native SDK as an
-initialization with a different configuration and surfaced as an `ApproovException`, with the
-service layer state left unchanged. Applications that re-initialize at runtime should therefore keep
-the comment stable or use the `reinit...` form.
+The `comment` is forwarded unchanged to the native Approov SDK. If the native SDK rejects a repeat
+initialization, the failure is surfaced as an `ApproovException` and the service layer state is
+left unchanged.
 
 ## Mutator APIs
 

@@ -39,7 +39,7 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('real-config', 'reinit-a');
+    await ApproovService.initialize('real-config', 'test-a');
     // No throw expected here - this is the bug being fixed.
     await ApproovService.initialize('');
 
@@ -58,14 +58,14 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('', 'reinit-b');
+    await ApproovService.initialize('', 'test-b');
     // No throw expected here either - this is the other half of the bug.
     await ApproovService.initialize('real-config-2');
 
     expect(
       bgCalls.where((c) => c.method == 'initialize').map((c) => c.arguments),
       [
-        {'initialConfig': '', 'updateConfig': 'auto', 'comment': 'reinit-b'},
+        {'initialConfig': '', 'updateConfig': 'auto', 'comment': 'test-b'},
         {
           'initialConfig': 'real-config-2',
           'updateConfig': 'auto',
@@ -147,9 +147,9 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('real-config', 'reinit-protected');
+    await ApproovService.initialize('real-config', 'test-protected');
     await expectLater(
-      ApproovService.initialize('different-config', 'reinit-different'),
+      ApproovService.initialize('different-config', 'test-different'),
       throwsA(isA<ApproovException>()
           .having((e) => e.cause ?? '', 'cause', contains('different config'))),
     );
@@ -186,10 +186,10 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('real-config', 'reinit-protected');
+    await ApproovService.initialize('real-config', 'test-protected');
 
     final reinitialization =
-        ApproovService.initialize('different-config', 'reinit-different');
+        ApproovService.initialize('different-config', 'test-different');
     // the attempt has reached native and has not returned yet, so anything
     // started from here really is in flight across the rejected attempt
     await nativeReached.future;
@@ -236,7 +236,7 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('', 'reinit-bypass-first');
+    await ApproovService.initialize('', 'test-bypass-first');
     // sanity: bypass really is "initialized but not protected"
     final bypassPreparation =
         await ApproovService.prepareRequestForApproovForTesting(
@@ -277,7 +277,7 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('real-config', 'reinit-protected');
+    await ApproovService.initialize('real-config', 'test-protected');
     ApproovService.setApproovHeader('X-Custom-Token', 'Bearer ');
     ApproovService.setBindingHeader('Authorization');
     ApproovService.addSubstitutionHeader('X-Api-Key', '');
@@ -285,7 +285,7 @@ void main() {
     addTearDown(() => ApproovService.setUseApproovStatusIfNoToken(false));
 
     await expectLater(
-      ApproovService.initialize('different-config', 'reinit-different'),
+      ApproovService.initialize('different-config', 'test-different'),
       throwsA(isA<ApproovException>()),
     );
 
@@ -324,9 +324,9 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('', 'reinit-empty-first');
+    await ApproovService.initialize('', 'test-empty-first');
     await expectLater(
-      ApproovService.initialize('bad-real-config', 'reinit-upgrade'),
+      ApproovService.initialize('bad-real-config', 'test-upgrade'),
       throwsA(isA<ApproovException>()
           .having((e) => e.cause ?? '', 'cause', contains('bad real config'))),
     );
@@ -449,7 +449,7 @@ void main() {
     ApproovService.addExclusionURLRegex('.*excluded.*');
     ApproovService.enableMessageSigning();
 
-    await ApproovService.initialize('real-config-reset', 'reinit-reset');
+    await ApproovService.initialize('real-config-reset', 'test-reset');
 
     expect(ApproovService.getServiceMutator(),
         same(ApproovServiceMutator.DEFAULT));
@@ -536,7 +536,7 @@ void main() {
       }
     };
 
-    await ApproovService.initialize('', 'reinit-c');
+    await ApproovService.initialize('', 'test-c');
 
     expect(await ApproovService.isInitialized(), true);
     expect(await ApproovService.isApproovEnabled(), false);
@@ -554,7 +554,7 @@ void main() {
       }
     };
 
-    await ApproovService.initialize('real-config-3', 'reinit-d');
+    await ApproovService.initialize('real-config-3', 'test-d');
 
     expect(await ApproovService.isInitialized(), true);
     expect(await ApproovService.isApproovEnabled(), true);
@@ -595,7 +595,7 @@ void main() {
     // so the flags alone cannot distinguish "never asked" from "asked, then
     // overridden". The *Consulted flags are what actually prove the mutator
     // was skipped entirely.
-    await ApproovService.initialize('', 'reinit-e');
+    await ApproovService.initialize('', 'test-e');
     final mutator = _AlwaysAllowMutator();
     ApproovService.setServiceMutator(mutator);
     addTearDown(() => ApproovService.setServiceMutator(null));
@@ -632,7 +632,7 @@ void main() {
     // still route through the mutator as before, so the bypass-mode check
     // is not accidentally short-circuiting (or inverted to always
     // short-circuit) regardless of configuration.
-    await ApproovService.initialize('real-config-4', 'reinit-f');
+    await ApproovService.initialize('real-config-4', 'test-f');
     final mutator = _AlwaysAllowMutator();
     ApproovService.setServiceMutator(mutator);
     addTearDown(() => ApproovService.setServiceMutator(null));
@@ -665,7 +665,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-precheck');
+      await ApproovService.initialize('', 'test-precheck');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -687,7 +687,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getdeviceid');
+      await ApproovService.initialize('', 'test-getdeviceid');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -709,7 +709,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-setdevkey');
+      await ApproovService.initialize('', 'test-setdevkey');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -733,7 +733,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-fetchtoken');
+      await ApproovService.initialize('', 'test-fetchtoken');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -757,7 +757,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getmessagesignature');
+      await ApproovService.initialize('', 'test-getmessagesignature');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -781,7 +781,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getaccountmessagesignature');
+      await ApproovService.initialize('', 'test-getaccountmessagesignature');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -805,7 +805,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-fetchsecurestring');
+      await ApproovService.initialize('', 'test-fetchsecurestring');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -829,7 +829,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-fetchcustomjwt');
+      await ApproovService.initialize('', 'test-fetchcustomjwt');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -853,7 +853,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getpins');
+      await ApproovService.initialize('', 'test-getpins');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -882,7 +882,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-setdatahash');
+      await ApproovService.initialize('', 'test-setdatahash');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -909,7 +909,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-substitutequeryparam');
+      await ApproovService.initialize('', 'test-substitutequeryparam');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -951,7 +951,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-prefetch');
+      await ApproovService.initialize('', 'test-prefetch');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -986,7 +986,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getlastarc');
+      await ApproovService.initialize('', 'test-getlastarc');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1037,7 +1037,7 @@ void main() {
         await server.close(force: true);
       });
 
-      await ApproovService.initialize('', 'reinit-e2e-loopback');
+      await ApproovService.initialize('', 'test-e2e-loopback');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1113,7 +1113,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-fetchtoken-protected');
+          'real-config', 'test-fetchtoken-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1157,7 +1157,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-prefetch-protected');
+          'real-config', 'test-prefetch-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1198,7 +1198,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-precheck-protected');
+          'real-config', 'test-precheck-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1237,7 +1237,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getdeviceid-protected');
+          'real-config', 'test-getdeviceid-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1274,7 +1274,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-setdevkey-protected');
+          'real-config', 'test-setdevkey-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1305,7 +1305,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getmessagesignature-protected');
+          'real-config', 'test-getmessagesignature-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1341,7 +1341,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getaccountmessagesignature-protected');
+          'real-config', 'test-getaccountmessagesignature-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1374,7 +1374,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-fetchsecurestring-protected');
+          'real-config', 'test-fetchsecurestring-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1411,7 +1411,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-fetchcustomjwt-protected');
+          'real-config', 'test-fetchcustomjwt-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1453,7 +1453,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getpins-protected');
+          'real-config', 'test-getpins-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1489,7 +1489,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-setdatahash-protected');
+          'real-config', 'test-setdatahash-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1520,7 +1520,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-substitutequeryparam-protected');
+          'real-config', 'test-substitutequeryparam-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1584,7 +1584,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getlastarc-protected');
+          'real-config', 'test-getlastarc-protected');
       fgCalls.clear();
       bgCalls.clear();
 

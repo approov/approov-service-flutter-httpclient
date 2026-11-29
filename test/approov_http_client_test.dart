@@ -227,7 +227,7 @@ void main() {
       }
     };
 
-    await ApproovService.initialize('test-config', 'reinit-account');
+    await ApproovService.initialize('test-config', 'test-account');
     final signature = await ApproovService.getAccountMessageSignature(message);
 
     expect(signature, 'account-signature');
@@ -256,7 +256,7 @@ void main() {
       }
     };
 
-    await ApproovService.initialize('test-config', 'reinit-fallback');
+    await ApproovService.initialize('test-config', 'test-fallback');
     final signature = await ApproovService.getAccountMessageSignature(message);
 
     expect(signature, 'legacy-signature');
@@ -455,7 +455,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-empty-secure-string');
+    await ApproovService.initialize('test-config', 'test-empty-secure-string');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.addSubstitutionHeader('X-Api-Key', 'Bearer ');
     addTearDown(() => ApproovService.removeSubstitutionHeader('X-Api-Key'));
@@ -524,7 +524,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-empty-token-signing');
+    await ApproovService.initialize('test-config', 'test-empty-token-signing');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.enableMessageSigning(
       defaultFactory: SignatureParametersFactory()
@@ -608,7 +608,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-signing-fail-open');
+    await ApproovService.initialize('test-config', 'test-signing-fail-open');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.enableMessageSigning(
       defaultFactory: SignatureParametersFactory()
@@ -687,7 +687,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-install-fail-open');
+    await ApproovService.initialize('test-config', 'test-install-fail-open');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.enableMessageSigning(
       defaultFactory: SignatureParametersFactory()
@@ -758,7 +758,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-digest-required');
+    await ApproovService.initialize('test-config', 'test-digest-required');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     // A GET has no body, so a REQUIRED body digest cannot be generated. This
     // is one of the two deliberate fail-closed signing conditions
@@ -835,7 +835,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-bad-alg');
+    await ApproovService.initialize('test-config', 'test-bad-alg');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     // The second deliberate fail-closed signing condition: a misconfigured
     // (unsupported) algorithm must abort rather than silently disable signing.
@@ -904,7 +904,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-missing-alg');
+    await ApproovService.initialize('test-config', 'test-missing-alg');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     // Parameters carrying no algorithm identifier at all must fail closed too, not
     // fall back to a default or silently proceed unsigned.
@@ -992,7 +992,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-staged-headers');
+    await ApproovService.initialize('test-config', 'test-staged-headers');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.enableMessageSigning(defaultFactory: factory);
 
@@ -1083,7 +1083,7 @@ void main() {
     };
     bgChannelHandler = (MethodCall call) async => null;
 
-    await ApproovService.initialize('test-config', 'reinit-skip-logging');
+    await ApproovService.initialize('test-config', 'test-skip-logging');
     ApproovService.setServiceMutator(_AllowSkipMutator());
     addTearDown(() => ApproovService.setServiceMutator(null));
 
@@ -1156,7 +1156,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-binding');
+    await ApproovService.initialize('test-config', 'test-binding');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.setBindingHeader('Authorization');
 

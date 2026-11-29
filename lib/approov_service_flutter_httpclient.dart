@@ -505,11 +505,7 @@ class ApproovService {
   /// substitution or Approov dynamic pinning. Ordinary TLS certificate validation still applies. An
   /// empty [config] supplied after a valid one is ignored, so protection cannot be dropped that way.
   ///
-  /// The [comment] participates in the native SDK's already-initialized matching, so a repeat call with
-  /// the same [config] is only accepted when [comment] is identical to the one used at first
-  /// initialization (commonly null), or starts with `reinit`. Any other comment - including swapping
-  /// null for the empty string - is rejected by the SDK as an initialization with a different
-  /// configuration.
+  /// The [comment] is forwarded unchanged to the native Approov SDK.
   ///
   /// @param config is the configuration string, or empty for bypass mode
   /// @param comment is an optional comment used during initialization or null if not required
