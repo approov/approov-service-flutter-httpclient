@@ -124,7 +124,7 @@ class ApproovService {
   /// `s.version` and the top CHANGELOG entry: a release bumps all four.
   /// `test/approov_bypass_mode_test.dart` fails if this drifts from
   /// `pubspec.yaml`.
-  static const String serviceLayerVersion = "3.5.8";
+  static const String serviceLayerVersion = "3.7.0";
 
   /// Identifier reported through `Approov.setUserProperty`. The prefix is what
   /// the attester matches against the account's permitted service-layer
