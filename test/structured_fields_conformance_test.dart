@@ -10,10 +10,14 @@ void main() {
   const fixturesRoot = 'test/third_party/structured_field_tests';
   final rootDirectory = Directory(fixturesRoot);
   if (!rootDirectory.existsSync()) {
-    fail(
-      'Expected Structured Field fixtures to be checked out at $fixturesRoot. '
-      'Run the test preparation script before executing this suite.',
+    // the fixtures are not in the repository, so a clean clone skips this suite
+    test(
+      'Structured Field conformance',
+      () {},
+      skip: 'Fixtures not found at $fixturesRoot. Copy them from '
+          'httpwg/structured-field-tests at revision 4a4782f, as ADVANCED.md "Testing" shows.',
     );
+    return;
   }
 
   final conformanceFiles = _collectFixtureFiles(rootDirectory, includeSerialisationTests: false);

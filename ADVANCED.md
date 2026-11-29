@@ -359,12 +359,13 @@ The package protects a WebSocket upgrade request through `ApproovHttpClient` as 
 
 ## Testing
 
-Message signing uses Structured Fields. To run the conformance tests:
-
-1. Clone [httpwg/structured-field-tests](https://github.com/httpwg/structured-field-tests).
-2. Copy `.json`, `README.md`, `LICENSE.md` and `serialisation-tests/` into `test/third_party/structured_field_tests`.
-3. Run:
+Message signing uses Structured Fields. The conformance tests use the fixtures of [httpwg/structured-field-tests](https://github.com/httpwg/structured-field-tests) at revision `4a4782f`. The fixtures are not in this repository. If they are missing, `flutter test` skips the conformance tests. To run them, do these steps in the root of this repository:
 
 ```bash
+git clone https://github.com/httpwg/structured-field-tests.git /tmp/structured-field-tests
+git -C /tmp/structured-field-tests checkout 4a4782f
+mkdir -p test/third_party/structured_field_tests
+cp /tmp/structured-field-tests/*.json /tmp/structured-field-tests/README.md /tmp/structured-field-tests/LICENSE.md test/third_party/structured_field_tests/
+cp -R /tmp/structured-field-tests/serialisation-tests test/third_party/structured_field_tests/
 flutter test test/structured_fields_conformance_test.dart
 ```
