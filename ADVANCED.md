@@ -26,7 +26,7 @@ The headers your backend can receive:
 
 ## What happens by default
 
-For each request that it processes, the package fetches an Approov token for the request URL. Then it applies the decisions of the installed service mutator. The package does not process a request before `initialize`, in [bypass mode](#bypass-initialization), to an [excluded URL](#excluding-urls), or a WebSocket upgrade.
+For each request that it processes, the package fetches an Approov token for the request URL. Then it applies the decisions of the installed service mutator. The package does not process a request before `initialize`, in [bypass mode](#bypass-initialization), or to an [excluded URL](#excluding-urls).
 
 The package gives you these standard mutators:
 
@@ -349,14 +349,14 @@ During development, `ApproovService.precheck()` tells you if the app passes atte
 
 `dart:io` does not let the package do all that the OkHttp package does:
 
-* `dart:io` sets the URL of a request when your app opens the request. So the package substitutes query parameters when your app opens the request, before the token fetch for the request. The package substitutes the query of a WebSocket URL with a substitution query parameter, but adds no token header, header substitutions or signature.
+* `dart:io` sets the URL of a request when your app opens the request. So the package substitutes query parameters when your app opens the request, before the token fetch for the request.
 * The pin check reads the certificates from a separate native connection, not from the connection of the request.
 * When `dart:io` sends a request again for HTTP authentication (the `authenticate` callback), the request carries the same token and signature.
 * The token binding lock works within one isolate. Requests from different isolates that carry different binding values can receive a token bound to the wrong value.
 * The package does not refresh the token or signature of a request that your app holds for a long time before it sends it.
 * `ApproovClient` requests have no `content-digest` (see [Body digest](#body-digest)).
 
-The package does not support WebSockets. The package adds no token, secure string headers or signature to a WebSocket upgrade through `ApproovHttpClient`. Pinning still applies.
+The package protects a WebSocket upgrade request through `ApproovHttpClient` as it protects all other requests: pins, the token and trace headers, secure strings and the signature. The package does not change the WebSocket messages after the upgrade.
 
 ## Testing
 

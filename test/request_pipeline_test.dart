@@ -780,9 +780,11 @@ void main() {
       expect(harness.fetchBindings['https://api.example.com/b'], 'user-b');
     });
 
-    test('a WebSocket upgrade is sent untouched but still pinned', () async {
+    test('a WebSocket upgrade is protected like any request, on a pinned connection',
+        () async {
       await ApproovService.initialize('config');
       ApproovService.addSubstitutionHeader('X-Api-Key', null);
+      ApproovService.addSubstitutionQueryParam('key');
       harness.secureStrings['placeholder'] = {
         'TokenFetchStatus': 'SUCCESS',
         'SecureString': 'real-secret',
@@ -791,18 +793,18 @@ void main() {
       addTearDown(client.close);
 
       // the local server answers 200, so the upgrade itself fails after the request is sent
-      await WebSocket.connect('wss://api.example.com/ws',
+      await WebSocket.connect('wss://api.example.com/ws?key=placeholder',
           headers: {'X-Api-Key': 'placeholder'},
           customClient: client).then<Object?>((_) => null,
           onError: (Object err) => err);
 
       final request = harness.requests.single;
       expect(request.header('Upgrade'), 'websocket');
-      expect(request.header('Approov-Token'), isNull);
-      expect(request.header('X-Api-Key'), 'placeholder');
-      expect(harness.methods, isNot(contains('fetchSecureString')));
+      expect(request.header('Approov-Token'), 'approov-token');
+      expect(request.header('X-Api-Key'), 'real-secret');
+      expect(request.uri.query, 'key=real-secret');
       expect(harness.methods, contains('fetchHostCertificates'),
-          reason: 'the connection is still pinned');
+          reason: 'the connection is pinned');
     });
   });
 

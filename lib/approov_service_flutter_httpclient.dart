@@ -2171,15 +2171,6 @@ class ApproovService {
     if (!shouldProcessApproov) return;
     final serviceMutator = mutator ?? _serviceMutator;
 
-    // a WebSocket upgrade is sent untouched, with no token fetch, Approov headers, secure strings or
-    // signature, while its connection is still pinned
-    final upgrade = request.headers[HttpHeaders.upgradeHeader];
-    if ((upgrade != null) &&
-        upgrade.any((value) => value.toLowerCase() == "websocket")) {
-      Log.d("$TAG: WebSocket upgrade to ${request.uri.host} sent without Approov processing");
-      return;
-    }
-
     // request an Approov token for the URL the app wrote, bound to the value of any token binding header
     final stopWatch = Stopwatch();
     stopWatch.start();

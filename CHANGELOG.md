@@ -15,7 +15,7 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - Secure strings are substituted only over `https`. Each occurrence of a query parameter is substituted, and the rest of the query keeps its encoding. `substituteQueryParam` uses the same rules, without the `https` check.
 - A request sent before `initialize` goes out without Approov protection, and the package logs a warning once. 3.5.8 threw an exception. A request sent while `initialize` runs waits for it, also when `initialize` leaves bypass mode.
 - `getLastARC()` makes no token fetch. It returns the ARC of the last fetch, or `""`.
-- The package adds no Approov token, secure string headers or signature to a WebSocket upgrade request. Pinning still applies. See [limits](ADVANCED.md#limits) for query parameters.
+- The package protects a WebSocket upgrade request as it protects all other requests, with pins, the token and trace headers, secure strings and the signature. It does not change the WebSocket messages. See [limits](ADVANCED.md#limits).
 - The package follows redirects itself. It protects each redirect for its own target with a new token, pin check, secure strings and signature. The headers that the package added are not sent to the target. `response.redirects` lists the redirects. See [redirects](ADVANCED.md#redirects).
 - Logged URLs and exception messages leave out the user info, query and fragment.
 - Message signatures take `created` and `expires` from `getServerAdjustedCurrentTimeMS()`.
