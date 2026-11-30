@@ -492,12 +492,15 @@ class ApproovService {
   }
 
   /// Logs a placeholder that is left in place, as a warning for a configuration problem (the request is
-  /// not https) or at debug level otherwise. A value is never logged.
+  /// not https, or the SDK reports the URL as `BAD_URL`) or at debug level otherwise. A value is never
+  /// logged.
   ///
   /// @param uri is the request URL
+  /// @param status is the token fetch status, or null if there is none
   /// @param message is the log message
-  static void _logPlaceholderLeft(Uri uri, String message) {
-    if (uri.scheme != "https") {
+  static void _logPlaceholderLeft(
+      Uri uri, ApproovTokenFetchStatus? status, String message) {
+    if ((uri.scheme != "https") || (status == ApproovTokenFetchStatus.BAD_URL)) {
       Log.w("$TAG: $message");
     } else {
       Log.d("$TAG: $message");
@@ -2110,11 +2113,12 @@ class ApproovService {
 
     // classify the URL, leaving every placeholder if it may not receive secure strings
     String? reason;
+    ApproovTokenFetchStatus? status;
     if (uri.scheme != "https") {
       reason = "request is not https";
     } else {
       try {
-        final status = (await _fetchApproovToken(uri.toString())).tokenFetchStatus;
+        status = (await _fetchApproovToken(uri.toString())).tokenFetchStatus;
         reason = _undeliveredReason(uri, status);
       } catch (err) {
         reason = "token fetch failed: $err";
@@ -2122,7 +2126,7 @@ class ApproovService {
     }
     if (reason != null) {
       for (final queryKey in present.keys) {
-        _logPlaceholderLeft(uri, "Secure string not substituted in query parameter $queryKey: "
+        _logPlaceholderLeft(uri, status, "Secure string not substituted in query parameter $queryKey: "
             "$reason, placeholder left");
       }
       return uri;
@@ -2246,7 +2250,12 @@ class ApproovService {
     if (status == ApproovTokenFetchStatus.BAD_URL) {
       // the SDK does not protect this URL, for example because it is not https, so a request that
       // proceeds is sent as the app wrote it
-      Log.d("$TAG: Approov token fetch for $host: ${status.name}, proceeding with no Approov header");
+      final arc = fetchResult.arc.isEmpty ? "" : ", ARC ${fetchResult.arc}";
+      final reasons = fetchResult.rejectionReasons.isEmpty
+          ? ""
+          : ", reasons ${fetchResult.rejectionReasons}";
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}$arc$reasons, "
+          "proceeding with no Approov header");
       _logUndeliveredHeaders(request, requestUri, status);
       return;
     }
@@ -2409,7 +2418,7 @@ class ApproovService {
       if ((value != null) &&
           value.startsWith(entry.value) &&
           (value.length > entry.value.length)) {
-        _logPlaceholderLeft(uri, "Secure string not substituted in header ${entry.key}: $reason, "
+        _logPlaceholderLeft(uri, status, "Secure string not substituted in header ${entry.key}: $reason, "
             "placeholder left");
       }
     }

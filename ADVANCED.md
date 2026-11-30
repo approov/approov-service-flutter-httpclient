@@ -326,7 +326,7 @@ ApproovService.setLoggingLevel(ApproovLogLevel.DEBUG);
 
 The levels are `OFF`, `ERROR`, `WARNING`, `INFO` and `DEBUG`. `TRACE` is deprecated and is the same as `DEBUG`. At `DEBUG` the package logs the [loggable token](https://docs.approov.io/core-concepts/approov-tokens/architecture-and-security/#loggable-tokens) of each request. Its `arc` claim tells why attestation gave that result. Logged URLs and exception messages do not include the user info, query or fragment.
 
-The package logs a `Secure string not substituted` line for each key that it does not replace. Most of these lines are at `DEBUG`. The package logs a key left in a request that is not `https` as a warning.
+The package logs a `Secure string not substituted` line for each key that it does not replace. Most of these lines are at `DEBUG`. The package logs a key left in a request that is not `https`, or that has the token fetch status `BAD_URL`, as a warning.
 
 To correlate a rejected request with your backend, read the device ID and the last Attestation Response Code:
 

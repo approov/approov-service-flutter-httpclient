@@ -10,6 +10,7 @@ import 'package:approov_service_flutter_httpclient/approov_service_flutter_httpc
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:logger/logger.dart';
 
 // a request seen by the local server
 class _ServerRequest {
@@ -467,6 +468,78 @@ void main() {
       }
       expect(harness.methods, isNot(contains('fetchSecureString')));
       expect(harness.methods, isNot(contains('getAccountMessageSignature')));
+    });
+
+    test('a BAD_URL request logs its ARC and warns of each placeholder left',
+        () async {
+      final logged = <LogEvent>[];
+      void listener(OutputEvent event) => logged.add(event.origin);
+      Logger.addOutputListener(listener);
+      final previousLevel = ApproovService.getLoggingLevel();
+      addTearDown(() {
+        Logger.removeOutputListener(listener);
+        ApproovService.setLoggingLevel(previousLevel);
+      });
+      ApproovService.setLoggingLevel(ApproovLogLevel.DEBUG);
+      ApproovService.setServiceMutator(ApproovServiceMutator.ALWAYS_PROCEED);
+      ApproovService.addSubstitutionHeader('X-Api-Key', 'Key ');
+      ApproovService.addSubstitutionQueryParam('key');
+      harness.secureStrings['key-name'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'BAD_URL',
+        'ARC': 'arc-code',
+        'RejectionReasons': 'reason-a',
+      };
+      List<String> messages(Level level) => logged
+          .where((event) => event.level == level)
+          .map((event) => '${event.message}')
+          .toList();
+
+      expect(
+          await harness.send('https://api.example.com/path?key=key-name',
+              headers: {'X-Api-Key': 'Key key-name'}),
+          200);
+
+      final request = harness.requests.single;
+      expect(request.uri.queryParameters['key'], 'key-name');
+      expect(request.header('X-Api-Key'), 'Key key-name');
+      expect(request.header('Approov-Token'), isNull);
+      final warnings = messages(Level.warning);
+      expect(warnings, hasLength(2));
+      expect(warnings.where((line) => line.contains('query parameter key:')),
+          hasLength(1));
+      expect(warnings.where((line) => line.contains('header X-Api-Key:')),
+          hasLength(1));
+      expect(
+          messages(Level.debug).where((line) =>
+              line.contains('BAD_URL') &&
+              line.contains('arc-code') &&
+              line.contains('reason-a')),
+          hasLength(1));
+      for (final line in warnings) {
+        expect(line, isNot(contains('key-name')));
+      }
+      for (final event in logged) {
+        expect('${event.message}', isNot(contains('real-secret')));
+      }
+
+      // a request that is not https still warns of each placeholder left
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'approov-token',
+      };
+      logged.clear();
+
+      expect(
+          await harness.send('http://api.example.com/path',
+              headers: {'X-Api-Key': 'Key key-name'}),
+          200);
+
+      expect(harness.requests.last.header('X-Api-Key'), 'Key key-name');
+      expect(messages(Level.warning).single, contains('header X-Api-Key:'));
     });
 
     test('CLOSE_FAILURE fails a BAD_URL request to an API domain', () async {
