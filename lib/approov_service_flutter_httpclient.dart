@@ -75,7 +75,7 @@ enum ApproovLogLevel {
   TRACE
 }
 
-ApproovLogLevel _approovLoggingLevel = ApproovLogLevel.WARNING;
+ApproovLogLevel _approovLoggingLevel = ApproovLogLevel.INFO;
 
 class _ApproovLogFilter extends LogFilter {
   @override
@@ -916,7 +916,7 @@ class ApproovService {
     );
   }
 
-  /// Sets service-layer logging level, which is WARNING by default.
+  /// Sets service-layer logging level, which is INFO by default.
   ///
   /// This controls all logging emitted by this package. Set [ApproovLogLevel.DEBUG] when collecting
   /// diagnostics. Note that DEBUG logs the loggable token of each token fetch, which carries the

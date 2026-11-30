@@ -297,7 +297,7 @@ static void setLoggingLevel(ApproovLogLevel level)
 static ApproovLogLevel getLoggingLevel()
 ```
 
-Sets or returns the level of the package logging. The levels are `OFF`, `ERROR`, `WARNING` (the default), `INFO` and `DEBUG`. `TRACE` is deprecated and is the same as `DEBUG`. At `DEBUG` the package logs the loggable token of each request. The SDK logging does not change. `initialize` does not reset the level.
+Sets or returns the level of the package logging. The levels are `OFF`, `ERROR`, `WARNING`, `INFO` (the default) and `DEBUG`. `TRACE` is deprecated and is the same as `DEBUG`. At `DEBUG` the package logs the loggable token of each request. The SDK logging does not change. `initialize` does not reset the level.
 
 ### Other members
 

@@ -6,6 +6,7 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - The package uses Approov SDK 3.7.0 on Android and iOS, where 3.5.8 used 3.5.3. A CocoaPods app adds the SDK pod from GitHub to its `Podfile`. See the [README](README.md#ios).
 - The minimum versions are Android API level 23 and iOS 12.0.
 - **Breaking:** `ApproovLogLevel` has the new values `INFO` and `DEBUG`. A `switch` over all values must handle them.
+- The default logging level is now `INFO` (was `WARNING`).
 - **Breaking:** An `ApproovException` that your own mutator hook throws while the package processes a request reaches your app as an `ApproovException` that names the hook. Your exception is in its `error`. The exceptions of the standard decisions keep their types.
 - An error from the Approov SDK or a mutator hook while the package processes a request fails the request with an `ApproovException`. The original error is in its `error`.
 - `NO_APPROOV_SERVICE` sends the token header with an empty token after any prefix, and the trace header when the SDK gives a trace ID.
@@ -36,7 +37,7 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - `ApproovService.getServerAdjustedCurrentTimeMS()`, the current time adjusted to the clock of the Approov servers. It throws `ApproovException` before `initialize` and in bypass mode, as `fetchToken` does.
 - `ApproovService.setInstallAttributes(String)`.
 - The names that all Approov packages use: `setTokenHeader`, `getTokenHeader`, `getTokenPrefix`, `setTraceIDHeader`, `getTraceIDHeader`, `isApproovServiceEnabled` and `isApproovProtectionEnabled`.
-- `ApproovLogLevel.INFO` and `ApproovLogLevel.DEBUG`. The default stays `WARNING`. The loggable token is logged at `DEBUG` only.
+- `ApproovLogLevel.INFO` and `ApproovLogLevel.DEBUG`. The loggable token is logged at `DEBUG` only.
 - `ApproovException.error`, the error that caused the exception.
 
 ### Deprecated

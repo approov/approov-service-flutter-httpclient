@@ -318,7 +318,7 @@ Keep the hooks short, because they run on the path of each request.
 
 ## Diagnostics
 
-The package logs at `WARNING` and above by default. To see the result of each token fetch, set the level to `DEBUG` in a debug build:
+The package logs at `INFO` and above by default. To see the result of each token fetch, set the level to `DEBUG` in a debug build:
 
 ```dart
 ApproovService.setLoggingLevel(ApproovLogLevel.DEBUG);
