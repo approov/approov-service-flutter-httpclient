@@ -2172,7 +2172,8 @@ class ApproovService {
       {required bool shouldProcessApproov,
       required ApproovRequestMutations requestMutations,
       ApproovServiceMutator? mutator,
-      Uri? appUri}) async {
+      Uri? appUri,
+      int? notApiDomainEpoch}) async {
     if (!shouldProcessApproov) return;
     final serviceMutator = mutator ?? _serviceMutator;
 
@@ -2259,6 +2260,18 @@ class ApproovService {
           "proceeding with no Approov header");
       _logUndeliveredHeaders(request, requestUri, status);
       return;
+    }
+
+    // a connection made while the host was not an Approov API domain is not pinned, so if a later
+    // configuration made the host an API domain then the request must not carry Approov headers on it;
+    // the request is not sent, and a retry gets a new connection that is set up for the pins
+    if ((notApiDomainEpoch != null) &&
+        (notApiDomainEpoch != _configEpoch) &&
+        await _isApproovApiHost(host)) {
+      Log.w("$TAG: $host became an Approov API domain after its connection was made, "
+          "so the request is not sent");
+      throw ApproovNetworkException(
+          "Approov configuration changed for $host after its connection was made, retry the request");
     }
     if (failure) {
       Log.d("$TAG: Approov token fetch for $host: ${status.name}, " +
@@ -3270,6 +3283,10 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // the client that opened the request, which also opens the request for any redirect
   final ApproovHttpClient _client;
 
+  // the configuration epoch at which the delegate of this request was made for a host that was not an
+  // Approov API domain, so without pinning, or null if the delegate was not made for such a host
+  final int? _notApiDomainEpoch;
+
   // true if a redirect response is to be followed, which the request does itself rather than its delegate
   bool _followRedirects = true;
 
@@ -3308,7 +3325,9 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
     required ApproovServiceMutator mutator,
     required Uri appUri,
     required ApproovHttpClient client,
+    int? notApiDomainEpoch,
   })  : _shouldProcessApproov = shouldProcessApproov,
+        _notApiDomainEpoch = notApiDomainEpoch,
         _requestMutations = requestMutations,
         _mutator = mutator,
         _appUri = appUri,
@@ -3342,6 +3361,7 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
           requestMutations: _requestMutations,
           mutator: _mutator,
           appUri: _appUri,
+          notApiDomainEpoch: _notApiDomainEpoch,
         );
       } catch (err, stackTrace) {
         final ApproovException failure = (err is ApproovException)
@@ -3804,6 +3824,9 @@ class ApproovHttpClient implements HttpClient {
   HttpClient _noConnectionClient =
       HttpClient(context: SecurityContext(withTrustedRoots: false));
 
+  // the configuration epoch at which each delegate was made for a host that was not an Approov API domain
+  static final Expando<int> _notApiDomainEpochs = Expando<int>();
+
   // indicates whether the ApproovHttpClient has been closed by calling close()
   bool _isClosed = false;
 
@@ -3957,9 +3980,11 @@ class ApproovHttpClient implements HttpClient {
       }
     }
     if (hostPins == null) {
-      // a host that is not an Approov API domain is neither probed nor pinned
+      // a host that is not an Approov API domain is neither probed nor pinned; the epoch of the pins is
+      // kept, so that a request on this client can find that a later configuration added the host
       final unpinnedHttpClient = HttpClient();
       _copyClientState(unpinnedHttpClient);
+      _notApiDomainEpochs[unpinnedHttpClient] = ApproovService._configEpoch;
       Log.d("$TAG: $isolate client ready for ${url.host}, not an Approov API domain");
       return unpinnedHttpClient;
     }
@@ -4170,6 +4195,7 @@ class ApproovHttpClient implements HttpClient {
         mutator: preparation.mutator,
         appUri: preparation.appUri,
         client: this,
+        notApiDomainEpoch: _notApiDomainEpochs[delegateClient!],
       );
     });
   }

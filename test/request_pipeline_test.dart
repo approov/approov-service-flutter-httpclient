@@ -236,6 +236,11 @@ class _Harness {
       case 'isApproovEnabled':
       case 'isInitialized':
         return true;
+      case 'fetchConfig':
+        return 'config';
+      case 'getConfigEpoch':
+        // the epoch of the last token fetch, as the SDK keeps one configuration epoch per process
+        return (tokenResults['*']?['ConfigEpoch'] as int?) ?? 0;
       default:
         return null;
     }
@@ -849,6 +854,41 @@ void main() {
       expect(request.header('Approov-TraceID'), isNull);
       expect(request.header('X-Api-Key'), 'placeholder');
       expect(harness.methods, isNot(contains('fetchSecureString')));
+    });
+
+    test('a request on a connection made before its host had pins is not sent',
+        () async {
+      await ApproovService.initialize('config');
+      // the SDK keeps the same configuration epoch until its configuration changes
+      harness.pins = {};
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'NO_NETWORK',
+        'ConfigEpoch': 1,
+      };
+      final client = harness.client();
+      addTearDown(client.close);
+      expect(await harness.send('https://api.example.com/a', using: client), 200);
+      expect(probes(), 0);
+
+      // the next token fetch brings a configuration that adds the host, after the connection of the
+      // request was made without pins
+      harness.pins = {'api.example.com': <String>[]};
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'approov-token',
+        'IsConfigChanged': true,
+        'ConfigEpoch': 2,
+      };
+      final failure = await harness
+          .send('https://api.example.com/b', using: client)
+          .then<Object?>((_) => null, onError: (Object err) => err);
+      expect(failure, isA<ApproovNetworkException>());
+      expect(harness.requests.length, 1, reason: 'the request is not sent');
+
+      // a retry gets a new connection, which is set up for the pins
+      expect(await harness.send('https://api.example.com/c', using: client), 200);
+      expect(probes(), 1);
+      expect(harness.requests.last.header('Approov-Token'), 'approov-token');
     });
 
     test('a host that is not an API domain is neither probed nor pinned',
