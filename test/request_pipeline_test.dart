@@ -950,6 +950,9 @@ void main() {
       expect(request.uri.query, 'key=real-secret');
       expect(harness.methods, contains('fetchHostCertificates'),
           reason: 'the connection is pinned');
+      expect(harness.argumentsOf('fetchHostCertificates').single['url'],
+          'https://api.example.com/',
+          reason: 'a wss URL with no port is probed on port 443');
     });
   });
 

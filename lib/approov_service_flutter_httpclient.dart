@@ -4199,6 +4199,11 @@ class ApproovHttpClient implements HttpClient {
 
   @override
   Future<HttpClientRequest> openUrl(String method, Uri url) async {
+    // dart:io WebSocket.connect gives port 0 for a wss or ws URL with no port, and dart:io HttpClient
+    // reads port 0 as the default port of the scheme, so do the same for the pins and the probe
+    if (url.hasPort && (url.port == 0) && (url.scheme == "https" || url.scheme == "http")) {
+      url = url.replace(port: (url.scheme == "https") ? 443 : 80);
+    }
     final preparation =
         await ApproovService._prepareRequestForApproov(method, url);
     return _openPrepared(method, preparation);
