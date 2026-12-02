@@ -2247,9 +2247,10 @@ class ApproovService {
       _logUndeliveredHeaders(request, requestUri, status);
       return;
     }
-    if (status == ApproovTokenFetchStatus.BAD_URL) {
-      // the SDK does not protect this URL, for example because it is not https, so a request that
-      // proceeds is sent as the app wrote it
+    if ((status == ApproovTokenFetchStatus.BAD_URL) ||
+        (requestUri.scheme.toLowerCase() != "https")) {
+      // the SDK does not protect this URL, or the URL is not https, so a request that proceeds is sent
+      // as the app wrote it: no token or trace header, no secure string and no signature
       final arc = fetchResult.arc.isEmpty ? "" : ", ARC ${fetchResult.arc}";
       final reasons = fetchResult.rejectionReasons.isEmpty
           ? ""

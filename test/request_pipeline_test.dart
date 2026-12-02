@@ -10,6 +10,7 @@ import 'package:approov_service_flutter_httpclient/approov_service_flutter_httpc
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart' as httpio;
 import 'package:logger/logger.dart';
 
 // a request seen by the local server
@@ -825,6 +826,31 @@ void main() {
       expect(probes(), 0);
     });
 
+    test('a request that is not https gets no Approov header, even on SUCCESS',
+        () async {
+      await ApproovService.initialize('config');
+      ApproovService.addSubstitutionHeader('X-Api-Key', null);
+      harness.tokenResults['*'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'Token': 'approov-token',
+        'TraceID': 'trace-1',
+      };
+      harness.secureStrings['placeholder'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
+
+      expect(
+          await harness.send('http://api.example.com/path',
+              headers: {'X-Api-Key': 'placeholder'}),
+          200);
+      final request = harness.requests.single;
+      expect(request.header('Approov-Token'), isNull);
+      expect(request.header('Approov-TraceID'), isNull);
+      expect(request.header('X-Api-Key'), 'placeholder');
+      expect(harness.methods, isNot(contains('fetchSecureString')));
+    });
+
     test('a host that is not an API domain is neither probed nor pinned',
         () async {
       await ApproovService.initialize('config');
@@ -1315,7 +1341,9 @@ void main() {
 
     test('ApproovClient follows a redirect with a token for the target',
         () async {
-      final base = 'http://127.0.0.1:${harness.port}';
+      // https, so that the request is protected: ApproovClient is IOClient(ApproovHttpClient()), and
+      // the harness client sends its https requests to the local server
+      final base = 'https://127.0.0.1:${harness.port}';
       harness.tokenResults['$base/start'] = {
         'TokenFetchStatus': 'SUCCESS',
         'Token': 'token-1',
@@ -1325,7 +1353,7 @@ void main() {
         'Token': 'token-2',
       };
       harness.redirects['127.0.0.1/start'] = (302, '/end');
-      final client = ApproovClient();
+      final client = httpio.IOClient(harness.client());
       addTearDown(client.close);
 
       final response = await client.get(Uri.parse('$base/start'));

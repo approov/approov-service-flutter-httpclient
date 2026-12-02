@@ -10,6 +10,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/loopback_client.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -452,10 +454,10 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
     final response = await client.get(
-      Uri.parse('http://${server.address.host}:${server.port}/'),
+      Uri.parse('https://${server.address.host}:${server.port}/'),
       headers: {'X-Api-Key': 'Bearer placeholder-key'},
     );
 
@@ -526,10 +528,10 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
     final response = await client
-        .get(Uri.parse('http://${server.address.host}:${server.port}/'));
+        .get(Uri.parse('https://${server.address.host}:${server.port}/'));
 
     expect(response.statusCode, 200);
     expect(observedHeaders.containsKey('signature'), isFalse,
@@ -609,11 +611,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     final response =
-        await client.get(Uri.parse('http://127.0.0.1:${server.port}/signed'));
+        await client.get(Uri.parse('https://127.0.0.1:${server.port}/signed'));
 
     expect(response.statusCode, 200);
     expect(response.body, 'ok');
@@ -688,11 +690,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     final response =
-        await client.get(Uri.parse('http://127.0.0.1:${server.port}/signed'));
+        await client.get(Uri.parse('https://127.0.0.1:${server.port}/signed'));
 
     expect(response.statusCode, 200);
     expect(observedHeaders['approov-token'], ['approov-token']);
@@ -765,11 +767,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     await expectLater(
-      client.get(Uri.parse('http://127.0.0.1:${server.port}/signed')),
+      client.get(Uri.parse('https://127.0.0.1:${server.port}/signed')),
       throwsA(anyOf(isA<ApproovException>(), isA<Exception>())),
     );
     expect(serverSawRequest, false,
@@ -834,11 +836,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     await expectLater(
-      client.get(Uri.parse('http://127.0.0.1:${server.port}/signed')),
+      client.get(Uri.parse('https://127.0.0.1:${server.port}/signed')),
       throwsA(anyOf(isA<ApproovException>(), isA<Exception>())),
     );
     expect(serverSawRequest, false,
@@ -905,10 +907,10 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
-    await client.get(Uri.parse('http://127.0.0.1:${server.port}/signed'));
+    await client.get(Uri.parse('https://127.0.0.1:${server.port}/signed'));
     expect(signatureSeen, ['account=:YWNjb3VudC1zaWduYXR1cmU=:']);
   });
 
@@ -985,9 +987,9 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
-    await client.get(Uri.parse('http://127.0.0.1:${server.port}/staged'));
+    await client.get(Uri.parse('https://127.0.0.1:${server.port}/staged'));
     return seen;
   }
 
@@ -1132,11 +1134,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     final response = await client.get(
-      Uri.parse('http://127.0.0.1:${server.port}/bound'),
+      Uri.parse('https://127.0.0.1:${server.port}/bound'),
       headers: {'Authorization': 'Bearer user-token'},
     );
 

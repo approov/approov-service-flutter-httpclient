@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:logger/logger.dart';
 
+import 'support/loopback_client.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -65,8 +67,10 @@ void main() {
       }
       return nativeMethods(call);
     });
+    // the pins name no API domain, so that a loopback server is neither probed nor pinned
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(bgChannel, (MethodCall call) async => null);
+        .setMockMethodCallHandler(bgChannel, (MethodCall call) async =>
+            (call.method == 'getPins') ? <String, dynamic>{} : null);
   });
 
   tearDown(() {
@@ -101,10 +105,10 @@ void main() {
     final previousOverrides = HttpOverrides.current;
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousOverrides);
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
     final response =
-        await client.get(Uri.parse('http://$host:${server.port}/signed'));
+        await client.get(Uri.parse('https://$host:${server.port}/signed'));
     expect(response.statusCode, 200);
     return observed;
   }
