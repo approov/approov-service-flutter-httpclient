@@ -491,6 +491,8 @@ class ApproovServiceMutator {
   /// only substituted for `SUCCESS` and `UNPROTECTED_URL`. Note that for a failure on a host that is not
   /// an Approov API domain, or for `BAD_URL`, the request is sent untouched whatever this returns, unless
   /// the implementation throws its own exception.
+  /// A request on a connection made before its host had pins is also decided as `BAD_URL`: this is
+  /// called again with a copy of the result that has the status `BAD_URL` and no token.
   ///
   /// @param approovResults is the interceptor token fetch result
   /// @param url is the request URL being processed

@@ -52,6 +52,8 @@ ApproovService.setServiceMutator(ApproovServiceMutator.ALWAYS_PROCEED);
 
 This table applies to your API domains only. A failed token fetch for any other host sends the request unchanged under both standard mutators. A request that goes ahead after a failed token fetch is not signed.
 
+A request on a connection made before its host had pins has the same decision as `BAD_URL`, and your own mutator sees `BAD_URL` for that `https` URL. Under `CLOSE_FAILURE` the request fails with `ApproovNetworkException`, so your app can retry it on a pinned connection.
+
 Under both mutators, these still fail the request:
 
 * a connection that fails the [pinning check](#connection-validation)

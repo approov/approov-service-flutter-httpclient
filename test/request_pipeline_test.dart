@@ -43,6 +43,9 @@ class _Harness {
     '*': {'TokenFetchStatus': 'SUCCESS', 'Token': 'approov-token'},
   };
 
+  // the results of the next token fetches, in order, which come before tokenResults
+  final List<Map<String, Object?>> queuedTokenResults = [];
+
   // the secure string fetch result for each key, where a missing key is UNKNOWN_KEY
   final Map<String, Map<String, Object?>> secureStrings = {};
 
@@ -209,8 +212,11 @@ class _Harness {
         final url = args['url'] as String;
         await Future<void>.delayed(sdkDelay);
         fetchBindings[url] = bindingValue;
-        await _deliver('${args['transactionID']}',
-            tokenResults[url] ?? tokenResults['*']!);
+        await _deliver(
+            '${args['transactionID']}',
+            queuedTokenResults.isNotEmpty
+                ? queuedTokenResults.removeAt(0)
+                : (tokenResults[url] ?? tokenResults['*']!));
         return null;
       case 'fetchSecureString':
         final key = args['key'] as String;
@@ -280,6 +286,26 @@ class _NoPinningMutator extends ApproovServiceMutator {
   @override
   bool handlePinningShouldProcessRequest(ApproovRequestSnapshot request) {
     return false;
+  }
+}
+
+// a mutator that records each token fetch result it decides on, and on BAD_URL either aborts the request
+// or lets it proceed
+class _BadUrlDecisionMutator extends ApproovServiceMutator {
+  _BadUrlDecisionMutator({required this.abort});
+
+  final bool abort;
+  final List<ApproovTokenFetchResult> seen = <ApproovTokenFetchResult>[];
+
+  @override
+  FutureOr<bool> handleInterceptorFetchTokenResult(
+      ApproovTokenFetchResult approovResults, String url) {
+    seen.add(approovResults);
+    if (approovResults.tokenFetchStatus == ApproovTokenFetchStatus.BAD_URL) {
+      if (abort) throw ApproovException('app abort');
+      return true;
+    }
+    return super.handleInterceptorFetchTokenResult(approovResults, url);
   }
 }
 
@@ -856,9 +882,20 @@ void main() {
       expect(harness.methods, isNot(contains('fetchSecureString')));
     });
 
-    test('a request on a connection made before its host had pins is not sent',
-        () async {
+    // makes a connection to api.example.com while it is not an Approov API domain, and sets the next token
+    // fetch to bring a configuration that adds the host; the requests carry a header placeholder, the
+    // SDK gives a trace ID and message signing is on
+    Future<ApproovHttpClient> makeStaleConnection(
+        ApproovServiceMutator? mutator) async {
       await ApproovService.initialize('config');
+      ApproovService.setServiceMutator(mutator);
+      addTearDown(() => ApproovService.setServiceMutator(null));
+      ApproovService.addSubstitutionHeader('X-Api-Key', 'Key ');
+      ApproovService.enableMessageSigning(defaultFactory: _accountFactory());
+      harness.secureStrings['key-name'] = {
+        'TokenFetchStatus': 'SUCCESS',
+        'SecureString': 'real-secret',
+      };
       // the SDK keeps the same configuration epoch until its configuration changes
       harness.pins = {};
       harness.tokenResults['*'] = {
@@ -876,19 +913,150 @@ void main() {
       harness.tokenResults['*'] = {
         'TokenFetchStatus': 'SUCCESS',
         'Token': 'approov-token',
+        'TraceID': 'trace-6',
         'IsConfigChanged': true,
         'ConfigEpoch': 2,
       };
-      final failure = await harness
-          .send('https://api.example.com/b', using: client)
+      return client;
+    }
+
+    const staleHeaders = {'X-Api-Key': 'Key key-name', 'X-App': 'value'};
+
+    // sends a request on the stale connection and returns any failure
+    Future<Object?> sendOnStaleConnection(ApproovHttpClient client) {
+      return harness
+          .send('https://api.example.com/b', headers: staleHeaders, using: client)
           .then<Object?>((_) => null, onError: (Object err) => err);
+    }
+
+    // expects the last request to be as the app wrote it, with nothing that the package adds
+    void expectSentAsWritten() {
+      final request = harness.requests.last;
+      expect(request.uri.path, '/b');
+      expect(request.header('X-Api-Key'), 'Key key-name');
+      expect(request.header('X-App'), 'value');
+      expect(request.header('Approov-Token'), isNull);
+      expect(request.header('Approov-TraceID'), isNull);
+      expect(request.header('Signature'), isNull);
+      expect(request.header('Signature-Input'), isNull);
+      expect(harness.methods, isNot(contains('fetchSecureString')));
+      expect(harness.methods, isNot(contains('getAccountMessageSignature')));
+    }
+
+    // expects a retry to get a new connection, which is set up for the pins
+    Future<void> expectPinnedRetry(ApproovHttpClient client) async {
+      expect(
+          await harness.send('https://api.example.com/c',
+              headers: staleHeaders, using: client),
+          200);
+      expect(probes(), 1);
+      final request = harness.requests.last;
+      expect(request.header('Approov-Token'), 'approov-token');
+      expect(request.header('X-Api-Key'), 'Key real-secret');
+      expect(request.header('Signature'), isNotNull);
+    }
+
+    test('a request on a connection made before its host had pins is not sent',
+        () async {
+      final client = await makeStaleConnection(null);
+
+      final failure = await sendOnStaleConnection(client);
+
       expect(failure, isA<ApproovNetworkException>());
       expect(harness.requests.length, 1, reason: 'the request is not sent');
+      await expectPinnedRetry(client);
+    });
 
-      // a retry gets a new connection, which is set up for the pins
-      expect(await harness.send('https://api.example.com/c', using: client), 200);
-      expect(probes(), 1);
-      expect(harness.requests.last.header('Approov-Token'), 'approov-token');
+    test('ALWAYS_PROCEED sends a request on a connection made before its host '
+        'had pins as the app wrote it', () async {
+      final client = await makeStaleConnection(
+          ApproovServiceMutator.ALWAYS_PROCEED);
+      final warnings = <String>[];
+      void listener(OutputEvent event) {
+        if (event.origin.level == Level.warning) {
+          warnings.add('${event.origin.message}');
+        }
+      }
+
+      Logger.addOutputListener(listener);
+      final failure = await sendOnStaleConnection(client);
+      Logger.removeOutputListener(listener);
+
+      expect(failure, isNull);
+      expect(harness.requests.length, 2);
+      expectSentAsWritten();
+      expect(warnings, hasLength(2));
+      expect(
+          warnings.where((line) =>
+              line.contains('api.example.com') && line.contains('pins')),
+          hasLength(1));
+      expect(warnings.where((line) => line.contains('header X-Api-Key:')),
+          hasLength(1));
+      for (final line in warnings) {
+        expect(line, isNot(contains('key-name')));
+        expect(line, isNot(contains('real-secret')));
+      }
+      await expectPinnedRetry(client);
+    });
+
+    test('a custom mutator decides a request on a connection made before its '
+        'host had pins as BAD_URL', () async {
+      for (final abort in [false, true]) {
+        final mutator = _BadUrlDecisionMutator(abort: abort);
+        final client = await makeStaleConnection(mutator);
+        harness.requests.clear();
+        mutator.seen.clear();
+
+        final failure = await sendOnStaleConnection(client);
+
+        final asked = mutator.seen
+            .map((result) => result.tokenFetchStatus.name)
+            .toList();
+        expect(asked, ['SUCCESS', 'BAD_URL'], reason: 'abort $abort');
+        expect(mutator.seen.last.token, '', reason: 'abort $abort');
+        if (abort) {
+          expect(failure.runtimeType, ApproovException);
+          expect(((failure as ApproovException).error as ApproovException).cause,
+              'app abort');
+          expect(harness.requests, isEmpty, reason: 'the request is not sent');
+        } else {
+          expect(failure, isNull);
+          expect(harness.requests.length, 1);
+          expectSentAsWritten();
+        }
+        ApproovService.resetInitStateForTesting();
+        harness.calls.clear();
+      }
+    });
+
+    test('a substituted query is never sent on a connection made before its '
+        'host had pins', () async {
+      for (final mutator in [
+        ApproovServiceMutator.CLOSE_FAILURE,
+        ApproovServiceMutator.ALWAYS_PROCEED,
+        _BadUrlDecisionMutator(abort: false),
+      ]) {
+        final client = await makeStaleConnection(mutator);
+        ApproovService.addSubstitutionQueryParam('key');
+        harness.requests.clear();
+        // the fetch that classifies the query comes before the configuration change
+        harness.queuedTokenResults.add({
+          'TokenFetchStatus': 'SUCCESS',
+          'Token': 'approov-token',
+          'ConfigEpoch': 1,
+        });
+
+        final failure = await harness
+            .send('https://api.example.com/q?key=key-name', using: client)
+            .then<Object?>((_) => null, onError: (Object err) => err);
+
+        expect(harness.methods, contains('fetchSecureString'),
+            reason: 'the query is substituted before the request is opened');
+        expect(failure, isA<ApproovNetworkException>(), reason: '$mutator');
+        expect(harness.requests, isEmpty, reason: '$mutator');
+        ApproovService.resetInitStateForTesting();
+        harness.calls.clear();
+      }
     });
 
     test('a host that is not an API domain is neither probed nor pinned',

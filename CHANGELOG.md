@@ -51,6 +51,7 @@ Entries marked **Breaking** need a source change. See [Upgrading from 3.5.x](REA
 - **Breaking:** `setApproovInterceptorExtensions` and `getApproovInterceptorExtensions`. Use `setServiceMutator` and `getServiceMutator`.
 
 ### Fixed
+- A request on a connection that the client made before its host had pins has nothing that the package adds. Under `CLOSE_FAILURE` it fails with `ApproovNetworkException`, and a retry uses a pinned connection. Under `ALWAYS_PROCEED` the package sends it as your app wrote it.
 - The package substitutes secure strings for APIs added with `approov api -add <domain> -noApproovToken`.
 - Within one isolate, each request's token is bound to the binding header value of that request. The last value of the header is used.
 - Pins match a host without regard to case and a trailing dot.

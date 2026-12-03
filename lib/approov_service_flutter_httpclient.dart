@@ -2263,15 +2263,37 @@ class ApproovService {
     }
 
     // a connection made while the host was not an Approov API domain is not pinned, so if a later
-    // configuration made the host an API domain then the request must not carry Approov headers on it;
-    // the request is not sent, and a retry gets a new connection that is set up for the pins
+    // configuration made the host an API domain then nothing that the package adds may go over it; the
+    // mutator decides the request as it decides BAD_URL, so it is not sent (and a retry gets a new
+    // connection that is set up for the pins) or it is sent as the app wrote it
     if ((notApiDomainEpoch != null) &&
         (notApiDomainEpoch != _configEpoch) &&
         await _isApproovApiHost(host)) {
-      Log.w("$TAG: $host became an Approov API domain after its connection was made, "
-          "so the request is not sent");
-      throw ApproovNetworkException(
+      final unpinnedFailure = ApproovNetworkException(
           "Approov configuration changed for $host after its connection was made, retry the request");
+      if (requestMutations.substitutionQueryParamKeys.isNotEmpty) {
+        // the URL carries a secure string, so the request cannot be sent as the app wrote it
+        Log.w("$TAG: $host became an Approov API domain after its connection was made without pins, "
+            "so the request is not sent");
+        throw unpinnedFailure;
+      }
+      try {
+        await _invokeMutator(
+            "handleInterceptorFetchTokenResult",
+            (mutator) => mutator.handleInterceptorFetchTokenResult(
+                _badUrlResult(fetchResult), requestUrl),
+            mutator: serviceMutator,
+            isRequestPath: true);
+      } on ApproovException catch (err) {
+        if (!isApproovStandardDecision(err)) rethrow;
+        Log.w("$TAG: $host became an Approov API domain after its connection was made without pins, "
+            "so the request is not sent");
+        throw unpinnedFailure;
+      }
+      Log.w("$TAG: $host became an Approov API domain after its connection was made without pins, "
+          "so the request is sent with no Approov header");
+      _logUndeliveredHeaders(request, requestUri, ApproovTokenFetchStatus.BAD_URL);
+      return;
     }
     if (failure) {
       Log.d("$TAG: Approov token fetch for $host: ${status.name}, " +
@@ -2415,6 +2437,29 @@ class ApproovService {
       await setDataHashInToken(bindingValue);
       return await _fetchApproovToken(url);
     });
+  }
+
+  /// Gets a copy of a token fetch result with the status `BAD_URL` and no token, for the mutator to decide
+  /// a request on a connection that is not pinned for its host.
+  ///
+  /// @param fetchResult is the token fetch result of the request
+  /// @return the copy
+  static ApproovTokenFetchResult _badUrlResult(
+      ApproovTokenFetchResult fetchResult) {
+    return ApproovTokenFetchResult(
+      tokenFetchStatus: ApproovTokenFetchStatus.BAD_URL,
+      token: "",
+      secureString: fetchResult.secureString,
+      arc: fetchResult.arc,
+      rejectionReasons: fetchResult.rejectionReasons,
+      isConfigChanged: fetchResult.isConfigChanged,
+      isForceApplyPins: fetchResult.isForceApplyPins,
+      measurementConfig: fetchResult.measurementConfig,
+      loggableToken: fetchResult.loggableToken,
+      traceID: fetchResult.traceID,
+      requestURL: fetchResult.requestURL,
+      useApproovStatusIfNoToken: fetchResult.useApproovStatusIfNoToken,
+    );
   }
 
   /// Logs by name each substitution header a request carries that is left unchanged because the request
