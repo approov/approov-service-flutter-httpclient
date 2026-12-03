@@ -329,6 +329,10 @@ class ApproovService {
       if (_isSensitiveLogField(fieldName)) {
         return "<redacted len=${value.length}>";
       }
+      // a URL is logged without its user info, query and fragment, as they may hold personal data
+      if ((fieldName != null) && fieldName.toLowerCase().contains("url")) {
+        return approovLoggableURL(value);
+      }
       if (value.length > _maxTraceLogStringLength) {
         return "${value.substring(0, _maxTraceLogStringLength)}...(${value.length} chars)";
       }

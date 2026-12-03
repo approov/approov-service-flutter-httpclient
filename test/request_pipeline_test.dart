@@ -574,6 +574,34 @@ void main() {
       expect(messages(Level.warning).single, contains('header X-Api-Key:'));
     });
 
+    test('the debug channel log leaves out the user info, query and fragment',
+        () async {
+      final logged = <String>[];
+      void listener(OutputEvent event) => logged.add('${event.origin.message}');
+      Logger.addOutputListener(listener);
+      final previousLevel = ApproovService.getLoggingLevel();
+      addTearDown(() {
+        Logger.removeOutputListener(listener);
+        ApproovService.setLoggingLevel(previousLevel);
+      });
+      ApproovService.setLoggingLevel(ApproovLogLevel.DEBUG);
+
+      expect(
+          await harness.send(
+              'https://user:pass@api.example.com/path?email=a%40b.example#frag'),
+          200);
+
+      final channelLines =
+          logged.where((line) => line.contains('fetchApproovToken args=')).toList();
+      expect(channelLines, isNotEmpty);
+      expect(channelLines.first, contains('https://api.example.com/path'));
+      for (final line in logged) {
+        expect(line, isNot(contains('user:pass')));
+        expect(line, isNot(contains('email=')));
+        expect(line, isNot(contains('frag')));
+      }
+    });
+
     test('CLOSE_FAILURE fails a BAD_URL request to an API domain', () async {
       harness.tokenResults['*'] = {'TokenFetchStatus': 'BAD_URL'};
 
