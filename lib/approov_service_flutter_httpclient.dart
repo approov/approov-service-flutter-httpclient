@@ -37,6 +37,7 @@ import 'src/message_signing.dart';
 import 'src/request_mutator.dart';
 export 'src/message_signing.dart'
     show
+        ApproovDefaultMessageSigning,
         ApproovMessageSigning,
         ApproovSigningContext,
         RequiredBodyDigestException,
@@ -61,10 +62,20 @@ export 'src/request_mutator.dart'
 /// - [OFF]: disables all package logging output.
 /// - [ERROR]: logs only errors.
 /// - [WARNING]: logs warnings and errors.
-/// - [TRACE]: enables detailed service-layer tracing.
-enum ApproovLogLevel { OFF, ERROR, WARNING, TRACE }
+/// - [INFO]: logs information, warnings and errors.
+/// - [DEBUG]: logs everything, including the loggable token of each token fetch.
+/// - [TRACE]: the same as [DEBUG].
+enum ApproovLogLevel {
+  OFF,
+  ERROR,
+  WARNING,
+  INFO,
+  DEBUG,
+  @Deprecated('Use DEBUG')
+  TRACE
+}
 
-ApproovLogLevel _approovLoggingLevel = ApproovLogLevel.WARNING;
+ApproovLogLevel _approovLoggingLevel = ApproovLogLevel.INFO;
 
 class _ApproovLogFilter extends LogFilter {
   @override
@@ -76,6 +87,10 @@ class _ApproovLogFilter extends LogFilter {
         return event.level.index >= Level.error.index;
       case ApproovLogLevel.WARNING:
         return event.level.index >= Level.warning.index;
+      case ApproovLogLevel.INFO:
+        return event.level.index >= Level.info.index;
+      case ApproovLogLevel.DEBUG:
+      // ignore: deprecated_member_use_from_same_package
       case ApproovLogLevel.TRACE:
         return true;
     }
@@ -109,7 +124,7 @@ class ApproovService {
   /// `s.version` and the top CHANGELOG entry: a release bumps all four.
   /// `test/approov_bypass_mode_test.dart` fails if this drifts from
   /// `pubspec.yaml`.
-  static const String serviceLayerVersion = "3.5.8";
+  static const String serviceLayerVersion = "3.7.0";
 
   /// Identifier reported through `Approov.setUserProperty`. The prefix is what
   /// the attester matches against the account's permitted service-layer
@@ -141,6 +156,9 @@ class ApproovService {
   // mutex to control access to the initialization process
   static final _initMutex = Mutex();
 
+  // mutex held while a request sets its token binding value and fetches its token
+  static final _bindingMutex = Mutex();
+
   // future for the SDK initialization that should be awaited on before performing any other SDK operations
   static Future<void>? _futureInitialization = null;
 
@@ -158,6 +176,9 @@ class ApproovService {
 
   // initial configuration string provided
   static String? _initialConfig = null;
+
+  // the ARC of the most recent token, secure string or custom JWT fetch, or empty if there is none
+  static String _lastARC = "";
 
   // Sentinel recorded as _initialConfig when this isolate initialized with an
   // empty config but the process-wide native layer was already protected: the
@@ -204,9 +225,6 @@ class ApproovService {
   // shows if this is the root or a background isolate
   static bool _isRootIsolate = false;
 
-  // true if the interceptor should proceed on network failures and not add an Approov token
-  static bool _proceedOnNetworkFail = false;
-
   // true if network-related token fetch failures should be injected in the configured
   // token header as status enum values when no token is available.
   static bool _useApproovStatusIfNoToken = false;
@@ -231,6 +249,22 @@ class ApproovService {
   // configuration for automatically signing outbound requests using Approov
   static ApproovMessageSigning? _messageSigning;
   static bool _installMessageSigningAvailable = true;
+
+  // true once the use of the device clock for the server adjusted time has been logged at warning level
+  static bool _serverTimeFallbackLogged = false;
+
+  // true once a missing install signature, a missing account signature, and a request left unsigned for
+  // want of any signature have been logged at a visible level, after which they are logged at debug level
+  static bool _installMissingLogged = false;
+  static bool _accountMissingLogged = false;
+  static bool _unsignedLogged = false;
+
+  // true once a request signed by a service mutator while enableMessageSigning is configured too has
+  // been logged at warning level
+  static bool _signerAndEnabledSigningLogged = false;
+
+  // true once a request made before initialize has been logged at warning level
+  static bool _requestBeforeInitializeLogged = false;
 
   // cached host certificates obtaining from probing the relevant host domains
   static Map<String, List<Uint8List>?> _hostCertificates =
@@ -294,6 +328,10 @@ class ApproovService {
     if (value is String) {
       if (_isSensitiveLogField(fieldName)) {
         return "<redacted len=${value.length}>";
+      }
+      // a URL is logged without its user info, query and fragment, as they may hold personal data
+      if ((fieldName != null) && fieldName.toLowerCase().contains("url")) {
+        return approovLoggableURL(value);
       }
       if (value.length > _maxTraceLogStringLength) {
         return "${value.substring(0, _maxTraceLogStringLength)}...(${value.length} chars)";
@@ -391,70 +429,86 @@ class ApproovService {
     return false;
   }
 
-  /// Indicates if status fallback is allowed for token-header injection.
+  /// Normalizes a host as the pins are looked up, in lowercase with one trailing dot removed.
   ///
-  /// The network-related statuses are only reachable here through a custom
-  /// mutator that deliberately returns true for them; the default mutator
-  /// fails closed on all three (TESTING_REQUIREMENTS §3).
+  /// @param host is the host to normalize
+  /// @return the normalized host
+  static String _normalizeHost(String host) {
+    final lower = host.toLowerCase();
+    return lower.endsWith(".") ? lower.substring(0, lower.length - 1) : lower;
+  }
+
+  /// Determines if a host is an Approov API domain, that is a key of the public-key-sha256 pin set other
+  /// than the "*" managed trust roots key, compared without regard to case and ignoring one trailing
+  /// dot. A pin set that cannot be read lists no host.
   ///
-  /// @param status is the token fetch status to evaluate
-  /// @return true if this status is allowed to be injected as fallback
-  static bool _isAllowedStatusFallback(ApproovTokenFetchStatus status) {
-    switch (status) {
-      case ApproovTokenFetchStatus.NO_NETWORK:
-      case ApproovTokenFetchStatus.POOR_NETWORK:
-      case ApproovTokenFetchStatus.MITM_DETECTED:
-      case ApproovTokenFetchStatus.NO_APPROOV_SERVICE:
+  /// @param host is the request host
+  /// @return true if the host is a key of the pin set, false otherwise
+  static Future<bool> _isApproovApiHost(String host) async {
+    Map pins;
+    try {
+      pins = await getPins("public-key-sha256");
+    } catch (err) {
+      Log.e("$TAG: getPins failed: $err");
+      return false;
+    }
+    final wanted = _normalizeHost(host);
+    for (final domain in pins.keys) {
+      if ((domain is String) &&
+          (domain != "*") &&
+          (_normalizeHost(domain) == wanted)) {
         return true;
-      default:
-        return false;
+      }
     }
+    return false;
   }
 
-  /// Logs a substitution that was skipped, leaving the placeholder in the outgoing
-  /// request.
+  /// Gets the value written in place of a placeholder whose secure string fetch failed while the request
+  /// continues, which is the status name, such as "REJECTED". SUCCESS has none, as it substitutes the
+  /// secure string. UNKNOWN_KEY has none either: the value is not a secure string key, so it is left as
+  /// the app wrote it.
   ///
-  /// The placeholder then travels where a credential belongs, and no exception is
-  /// raised, so this log is the only evidence the decision was taken
-  /// (`TESTING_REQUIREMENTS.md` §3). Level depends on who decided: `UNKNOWN_KEY` is
-  /// the default mutator reporting a key this account does not define, which is a
-  /// configuration state and logged at warning. Any other status can only reach here
-  /// because a custom mutator overrode a policy that would otherwise have failed the
-  /// request, so it is logged at error.
-  ///
-  /// @param operation describes the substitution for the log line
-  /// @param fetchResult is the secure string fetch result that was skipped
-  static void _logSubstitutionSkipped(
-      String operation, ApproovTokenFetchResult fetchResult) {
+  /// @param fetchResult is the secure string fetch result
+  /// @return the status to write in place of the placeholder, or null for SUCCESS and UNKNOWN_KEY
+  static String? _failureStatusValue(ApproovTokenFetchResult fetchResult) {
     final status = fetchResult.tokenFetchStatus;
-    final message = "$TAG: $operation skipped on ${status.name} - the "
-        "placeholder is left in the request and no error is raised";
-    if (status == ApproovTokenFetchStatus.UNKNOWN_KEY) {
-      Log.w(message);
+    if ((status == ApproovTokenFetchStatus.SUCCESS) ||
+        (status == ApproovTokenFetchStatus.UNKNOWN_KEY)) {
+      return null;
+    }
+    return status.name;
+  }
+
+  /// Determines why a request whose token fetch returned the given status receives no secure strings,
+  /// since they are only sent to a token-protected (SUCCESS) or secrets-only (UNPROTECTED_URL) API over
+  /// https.
+  ///
+  /// @param uri is the request URL
+  /// @param status is the token fetch status
+  /// @return the reason, or null if secure strings may be substituted
+  static String? _undeliveredReason(Uri uri, ApproovTokenFetchStatus status) {
+    if (uri.scheme != "https") return "request is not https";
+    if ((status == ApproovTokenFetchStatus.SUCCESS) ||
+        (status == ApproovTokenFetchStatus.UNPROTECTED_URL)) {
+      return null;
+    }
+    return "token fetch status ${status.name}";
+  }
+
+  /// Logs a placeholder that is left in place, as a warning for a configuration problem (the request is
+  /// not https, or the SDK reports the URL as `BAD_URL`) or at debug level otherwise. A value is never
+  /// logged.
+  ///
+  /// @param uri is the request URL
+  /// @param status is the token fetch status, or null if there is none
+  /// @param message is the log message
+  static void _logPlaceholderLeft(
+      Uri uri, ApproovTokenFetchStatus? status, String message) {
+    if ((uri.scheme != "https") || (status == ApproovTokenFetchStatus.BAD_URL)) {
+      Log.w("$TAG: $message");
     } else {
-      Log.e("$message (a custom mutator allowed a status the default policy "
-          "fails on)");
+      Log.d("$TAG: $message");
     }
-  }
-
-  /// Computes status fallback header value for token injection, if applicable.
-  ///
-  /// This is only used when:
-  /// - token fetch did not return a token
-  /// - `setUseApproovStatusIfNoToken(true)` is active
-  /// - fetch status is in the fallback allowlist
-  ///
-  /// @param fetchResult is the token fetch result for the current request
-  /// @return status enum string to inject in token header, or null if not allowed
-  static String? _statusFallbackHeaderValue(
-      ApproovTokenFetchResult fetchResult) {
-    if (!_useApproovStatusIfNoToken) return null;
-    if (fetchResult.token.isNotEmpty) return null;
-    final status = fetchResult.tokenFetchStatus;
-    if (_isAllowedStatusFallback(status)) {
-      return status.name;
-    }
-    return null;
   }
 
   /// Builds a request snapshot for mutator callbacks.
@@ -473,25 +527,44 @@ class ApproovService {
     );
   }
 
-  /// Invokes a mutator callback with consistent async and error normalization.
+  /// Invokes a hook of the service mutator, handling sync and async implementations the same way.
   ///
-  /// All callback invocations are wrapped in [Future.sync] so both sync and async
-  /// callback implementations are handled uniformly. Non-Approov exceptions are
-  /// normalized to [ApproovException].
+  /// An error that is not an [ApproovException] is logged naming the hook and converted to an
+  /// [ApproovException] with the original as its `error`. On the request path an [ApproovException] is
+  /// only passed through unchanged if a standard decision of [ApproovServiceMutator] raised it; one that
+  /// the app's own hook raised is converted in the same way. For a direct method, such as fetchToken, an
+  /// [ApproovException] is always passed through unchanged.
   ///
-  /// @param callback is the mutator callback to invoke
-  /// @return callback result value
-  /// @throws ApproovException for callback failures
-  static Future<T> _invokeMutator<T>(
-      FutureOr<T> Function(ApproovServiceMutator mutator) callback) async {
-    final mutator = _serviceMutator;
+  /// @param hook is the name of the hook, for the log and the exception message
+  /// @param callback is the call into the mutator
+  /// @param mutator is the mutator to call, or null for the one currently installed
+  /// @param isRequestPath is true if the hook is called while a request is processed
+  /// @return the result of the hook
+  /// @throws ApproovException if the hook fails
+  static Future<T> _invokeMutator<T>(String hook,
+      FutureOr<T> Function(ApproovServiceMutator mutator) callback,
+      {ApproovServiceMutator? mutator, bool isRequestPath = false}) async {
+    final selectedMutator = mutator ?? _serviceMutator;
     try {
-      return await Future.sync(() => callback(mutator));
-    } on ApproovException {
-      rethrow;
+      return await Future.sync(() => callback(selectedMutator));
+    } on ApproovException catch (err) {
+      if (!isRequestPath || isApproovStandardDecision(err)) rethrow;
+      throw _mutatorFailure(hook, err);
     } catch (err) {
-      throw ApproovException("Mutator error: $err");
+      throw _mutatorFailure(hook, err);
     }
+  }
+
+  /// Converts an error thrown by a hook of the service mutator into an [ApproovException] with the
+  /// original as its `error`, logged at error level naming the hook.
+  ///
+  /// @param hook is the name of the hook
+  /// @param err is the error the hook threw
+  /// @return the exception to throw
+  static ApproovException _mutatorFailure(String hook, Object err) {
+    final message = "ApproovServiceMutator.$hook failed: $err";
+    Log.e("$TAG: $message");
+    return ApproovException(message, error: err);
   }
 
   /// Initialize the Approov SDK. This must be called prior to any other methods on the ApproovService.
@@ -505,16 +578,37 @@ class ApproovService {
   /// substitution or Approov dynamic pinning. Ordinary TLS certificate validation still applies. An
   /// empty [config] supplied after a valid one is ignored, so protection cannot be dropped that way.
   ///
-  /// The [comment] participates in the native SDK's already-initialized matching, so a repeat call with
-  /// the same [config] is only accepted when [comment] is identical to the one used at first
-  /// initialization (commonly null), or starts with `reinit`. Any other comment - including swapping
-  /// null for the empty string - is rejected by the SDK as an initialization with a different
-  /// configuration.
+  /// The [comment] is forwarded unchanged to the native Approov SDK.
   ///
   /// @param config is the configuration string, or empty for bypass mode
   /// @param comment is an optional comment used during initialization or null if not required
   /// @throws ApproovException if the initialization is rejected by the native SDK
   static Future<void> initialize(String config, [String? comment]) async {
+    // An upgrade out of bypass mode gates requests from the moment it is called. A request made before
+    // the previous initialization has been awaited would otherwise find bypass mode still in force and
+    // go out without Approov protection.
+    if (_isInitialized && !_isApproovActive && config.isNotEmpty) {
+      final previousInitialization = _futureInitialization;
+      final upgrade = () async {
+        try {
+          await previousInitialization;
+        } catch (_) {
+          // a failed previous attempt does not block this one
+        }
+        await _initializeAsync(config, comment);
+      }();
+      _futureInitialization = upgrade;
+      try {
+        await upgrade;
+      } catch (_) {
+        // bypass mode stays in force, so restore a resolved future unless a newer attempt replaced it
+        if (_isInitialized && identical(_futureInitialization, upgrade)) {
+          _futureInitialization = Future<void>.value();
+        }
+        rethrow;
+      }
+      return;
+    }
     if (_futureInitialization != null) {
       // ensure we wait in case initialize has been called previously - a failure
       // in that previous attempt must not block this one: it is either a retry
@@ -536,8 +630,8 @@ class ApproovService {
     // unpublished, _requireInitialized() would resolve instantly against the
     // stale bypass future, and every request issued during the upgrade would go
     // out with no token and no Approov pinning because _isApproovActive is still
-    // false. The "Empty Then Valid Configuration" upgrade the spec supports
-    // (TESTING_REQUIREMENTS §1) must gate traffic until it resolves.
+    // false. An upgrade from an empty configuration to a valid one must gate
+    // traffic until it resolves, which the bypass branch above does from the call.
     final bool alreadyProtected = _isInitialized && _isApproovActive;
     final attemptedInitialization = _initializeAsync(config, comment);
     if (!alreadyProtected) {
@@ -557,9 +651,8 @@ class ApproovService {
     // re-initialization continue to be served under the config that is actually
     // still in force. Publishing the in-flight attempt would fail every
     // concurrent request with that attempt's error even though the layer remains
-    // fully functional under the original config (TESTING_REQUIREMENTS §1
-    // "Different Config Failure State": if the layer was protecting traffic with
-    // the original config it continues to do so).
+    // fully functional under the original config: a layer that was protecting
+    // traffic with the original config continues to do so.
     try {
       await attemptedInitialization;
     } catch (_) {
@@ -615,10 +708,8 @@ class ApproovService {
           config.isEmpty &&
           _isApproovActive) {
         // Empty configuration after a valid/protected initialization is
-        // ignored outright, regardless of any "reinit" comment - it must never
-        // silently drop an already-active configuration back into bypass mode
-        // (see TESTING_REQUIREMENTS.md §1, "Empty Configuration after Valid
-        // Configuration").
+        // ignored outright, regardless of any comment - it must never
+        // silently drop an already-active configuration back into bypass mode.
         Log.d(
             "$TAG: $isolate initialization ignoring empty configuration; already initialized");
       } else {
@@ -646,9 +737,7 @@ class ApproovService {
           // locally in that case would make only this isolate run unprotected
           // while isApproovEnabled() (native-backed) still reports true, so
           // query native and record protected mode instead
-          // (TESTING_REQUIREMENTS.md §1, "Empty Configuration after Valid
-          // Configuration": the empty call must not affect existing
-          // functionality).
+          // (the empty call must not affect existing functionality).
           String effectiveConfig = config;
           if (config.isEmpty) {
             // Ask the native layer whether the process is already protected. The
@@ -658,8 +747,7 @@ class ApproovService {
             // channel does not silently become an assumption of bypass.
             //
             // If neither channel can answer, bypass is assumed, because
-            // TESTING_REQUIREMENTS.md section 1 requires an empty config with no
-            // prior initialization to enter bypass mode. Note that this is the
+            // an empty config with no prior initialization must enter bypass mode. Note that this is the
             // permissive outcome: no token injection and no Approov pinning. It is
             // therefore logged at error level rather than passed over quietly, so an
             // isolate running unprotected because a probe failed is visible in the
@@ -706,8 +794,7 @@ class ApproovService {
           // would wipe the runtime configuration (token headers, substitution
           // maps, exclusion regexes, mutator) while _initialConfig still named
           // the previous config, leaving a half-applied state behind a failed
-          // attempt. TESTING_REQUIREMENTS §1 "Service-Layer State Only Updated
-          // On Success" forbids exactly that.
+          // attempt. State must only change on success.
           _resetServiceStateAfterSuccessfulInitialization();
           _isInitialized = true;
           _initialConfig = effectiveConfig;
@@ -715,7 +802,7 @@ class ApproovService {
           Log.d("$TAG: $isolate initialization complete");
         } catch (err, stack) {
           Log.e("$TAG: $isolate initialization exception $err: $stack");
-          throw ApproovException('$err');
+          throw ApproovException('$err', error: err);
         }
 
         if (config.isNotEmpty) {
@@ -741,10 +828,10 @@ class ApproovService {
   }
 
   static void _resetServiceStateAfterSuccessfulInitialization() {
+    _lastARC = "";
     _approovTokenHeader = APPROOV_HEADER;
     _approovTraceIDHeader = APPROOV_TRACE_ID_HEADER;
     _approovTokenPrefix = APPROOV_TOKEN_PREFIX;
-    _proceedOnNetworkFail = false;
     _useApproovStatusIfNoToken = false;
     _bindingHeader = null;
     _substitutionHeaders = {};
@@ -757,47 +844,15 @@ class ApproovService {
     _configEpoch++;
   }
 
-  /// **Obsolete no-op.** Retained so existing code keeps compiling; the value is
-  /// ignored and network-failure behaviour is decided entirely by the service
-  /// mutator.
+  /// Sets whether the Approov fetch status is used as the value of the token header when no token is
+  /// available. When the token fetch fails and the service mutator lets the request proceed, the token
+  /// header is sent with an empty token after any prefix by default. With this flag the token fetch
+  /// status name, such as "NO_NETWORK" or "REJECTED", is sent instead, which lets your backend API see
+  /// why a particular request carries no valid token. With this flag the default mutator also lets a
+  /// request proceed on the network failures NO_NETWORK, POOR_NETWORK and MITM_DETECTED.
   ///
-  /// The flag was the wrong mechanism. It was a single global switch over every
-  /// status the SDK can report on a network failure, so it could not distinguish
-  /// "no network" from `MITM_DETECTED` - and proceeding on the latter means
-  /// continuing after the SDK has detected interception, and possibly before any
-  /// dynamic pins have been received. A mutator can express the intended policy
-  /// per status instead, which is now the supported route: override
-  /// [ApproovServiceMutator.handleInterceptorFetchTokenResult] (and the
-  /// substitution handlers) and install it with
-  /// [ApproovService.setServiceMutator].
-  ///
-  /// `approov-service-okhttp` obsoleted the same setter for the same reason; this
-  /// aligns the two layers.
-  ///
-  /// @param proceed ignored
-  @Deprecated('Obsolete no-op: install a custom ApproovServiceMutator instead. '
-      'Network-failure policy is decided per status by the mutator.')
-  static void setProceedOnNetworkFail(bool proceed) {
-    Log.d("$TAG: setProceedOnNetworkFail $proceed ignored, this setter is an "
-        "obsolete no-op - install a custom ApproovServiceMutator instead");
-  }
-
-  /// Enables or disables status fallback in the configured token header when no token
-  /// is available.
-  ///
-  /// When enabled, and a mutator allows interceptor token processing to continue, the
-  /// configured token header receives status enum values for allowlisted statuses:
-  /// `NO_APPROOV_SERVICE`, `NO_NETWORK`, `POOR_NETWORK`, `MITM_DETECTED`.
-  ///
-  /// The default mutator only continues for `NO_APPROOV_SERVICE`; the three
-  /// network-related statuses fail closed unless a custom mutator overrides
-  /// [ApproovServiceMutator.handleInterceptorFetchTokenResult]. This flag never
-  /// decides whether a request proceeds - it only controls backend visibility.
-  ///
-  /// When disabled, no token header is set at all if no token is available: an
-  /// empty-valued or prefix-only header is never sent.
-  ///
-  /// @param shouldUse is true to enable status fallback, false to disable
+  /// @param shouldUse is true if the fetch status should be used as the token header value when no
+  /// token is available
   static void setUseApproovStatusIfNoToken(bool shouldUse) {
     Log.d("$TAG: setUseApproovStatusIfNoToken $shouldUse");
     _useApproovStatusIfNoToken = shouldUse;
@@ -810,31 +865,45 @@ class ApproovService {
     return _useApproovStatusIfNoToken;
   }
 
+  /// Builds the value of the Approov token header from a token fetch result. If no token is available
+  /// and setUseApproovStatusIfNoToken is enabled then the fetch status name is used instead of the
+  /// empty token.
+  ///
+  /// @param prefix is the prefix to be placed before the token
+  /// @param fetchResult is the token fetch result
+  /// @return the value to set on the Approov token header
+  static String _buildTokenHeaderValue(
+      String prefix, ApproovTokenFetchResult fetchResult) {
+    if (fetchResult.token.isEmpty && _useApproovStatusIfNoToken) {
+      return prefix + fetchResult.tokenFetchStatus.name;
+    }
+    return prefix + fetchResult.token;
+  }
+
+  /// Adds the Approov token header, and the trace ID header if the SDK provides a trace ID, to a request
+  /// that proceeds with Approov headers. After a failed fetch the token header holds an empty token after
+  /// any prefix, or the status if setUseApproovStatusIfNoToken is enabled.
+  ///
+  /// @param setHeader sets a header on the request
+  /// @param fetchResult is the token fetch result
+  /// @param requestMutations records the headers that are set
   static void _applyTokenFetchResultHeaders(
     void Function(String name, String value) setHeader,
     ApproovTokenFetchResult fetchResult,
     ApproovRequestMutations requestMutations,
   ) {
-    final statusFallbackValue = _statusFallbackHeaderValue(fetchResult);
-    if (fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS &&
-        fetchResult.token.isNotEmpty) {
-      setHeader(_approovTokenHeader, _approovTokenPrefix + fetchResult.token);
-      requestMutations.setTokenHeaderKey(_approovTokenHeader);
-      final String? traceIDHeader = _approovTraceIDHeader;
-      final String traceID = fetchResult.traceID;
-      if ((traceIDHeader != null) && traceID.isNotEmpty) {
-        setHeader(traceIDHeader, traceID);
-        requestMutations.setTraceIDHeaderKey(traceIDHeader);
-      }
-    } else if (statusFallbackValue != null) {
-      // No token is available. The header is emitted only when
-      // setUseApproovStatusIfNoToken(true) is active, carrying the fetch status
-      // name so the backend has evidence that Approov processing ran
-      // (TESTING_REQUIREMENTS §2 "Token Fallback Status"). With the fallback
-      // disabled the header is omitted entirely rather than sent empty or
-      // prefix-only, as §2 "Missing Artifacts Fallback" requires.
-      setHeader(_approovTokenHeader, _approovTokenPrefix + statusFallbackValue);
-      requestMutations.setTokenHeaderKey(_approovTokenHeader);
+    // the token header name and prefix are read together
+    final String tokenHeader = _approovTokenHeader;
+    final String tokenPrefix = _approovTokenPrefix;
+    setHeader(tokenHeader, _buildTokenHeaderValue(tokenPrefix, fetchResult));
+    requestMutations.setTokenHeaderKey(tokenHeader);
+
+    // the trace ID header is added whenever the SDK provides a trace ID
+    final String? traceIDHeader = _approovTraceIDHeader;
+    final String traceID = fetchResult.traceID;
+    if ((traceIDHeader != null) && traceID.isNotEmpty) {
+      setHeader(traceIDHeader, traceID);
+      requestMutations.setTraceIDHeaderKey(traceIDHeader);
     }
   }
 
@@ -851,10 +920,11 @@ class ApproovService {
     );
   }
 
-  /// Sets service-layer logging level.
+  /// Sets service-layer logging level, which is INFO by default.
   ///
-  /// This controls all logging emitted by this package. Set [ApproovLogLevel.TRACE]
-  /// when collecting diagnostics for customer issues.
+  /// This controls all logging emitted by this package. Set [ApproovLogLevel.DEBUG] when collecting
+  /// diagnostics. Note that DEBUG logs the loggable token of each token fetch, which carries the
+  /// device ID.
   ///
   /// @param level is the desired service-layer logging level
   static void setLoggingLevel(ApproovLogLevel level) {
@@ -893,33 +963,80 @@ class ApproovService {
     try {
       await _invokeFgMethod('setDevKey', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
-  /// Sets the header that the Approov token is added on, as well as an optional
-  /// prefix String (such as "Bearer "). By default the token is provided on
-  /// "Approov-Token" with no prefix.
+  /// Sets the header that the Approov token is added on, as well as an optional prefix String (such as
+  /// "Bearer "). By default the token is provided on "Approov-Token" with no prefix. Note that if no token
+  /// could be obtained and the service mutator lets the request proceed, then the header is sent with an
+  /// empty token after the prefix, or with the token fetch status if setUseApproovStatusIfNoToken is
+  /// enabled.
   ///
   /// @param header is the header to place the Approov token on
   /// @param prefix is any prefix String for the Approov token header, or null for no prefix
-  static void setApproovHeader(String header, String? prefix) {
-    Log.d("$TAG: setApproovHeader $header $prefix");
+  static void setTokenHeader(String header, String? prefix) {
+    Log.d("$TAG: setTokenHeader $header, $prefix");
     _approovTokenHeader = header;
-    _approovTokenPrefix = prefix ?? "";
+    _approovTokenPrefix = prefix ?? APPROOV_TOKEN_PREFIX;
   }
 
-  /// Sets the header that receives any Approov TraceID value provided by the SDK. Passing null disables adding the header.
+  /// Gets the header that is used to add the Approov token.
   ///
-  /// @param header is the header to carry the Approov TraceID, or null to disable
-  static void setApproovTraceIDHeader(String? header) {
-    Log.d("$TAG: setApproovTraceIDHeader $header");
+  /// @return the header used for the Approov token
+  static String getTokenHeader() {
+    return _approovTokenHeader;
+  }
+
+  /// Gets the prefix that is added before the Approov token in the header.
+  ///
+  /// @return the prefix added before the Approov token
+  static String getTokenPrefix() {
+    return _approovTokenPrefix;
+  }
+
+  /// Sets the header that any Approov TraceID value provided by the SDK is added on. By default the
+  /// TraceID is provided on "Approov-TraceID" if one is available.
+  ///
+  /// @param header is the header to place the Approov TraceID on, or null to disable the header
+  static void setTraceIDHeader(String? header) {
+    Log.d("$TAG: setTraceIDHeader $header");
     _approovTraceIDHeader = header;
   }
 
-  /// Gets the header used to carry the Approov TraceID, or null if disabled.
-  static String? getApproovTraceIDHeader() {
+  /// Gets the header that is used to add the Approov TraceID.
+  ///
+  /// @return the header used for the Approov TraceID, or null if disabled
+  static String? getTraceIDHeader() {
     return _approovTraceIDHeader;
+  }
+
+  /// Sets the header that the Approov token is added on, as well as an optional prefix String.
+  /// Deprecated: use setTokenHeader instead.
+  ///
+  /// @param header is the header to place the Approov token on
+  /// @param prefix is any prefix String for the Approov token header, or null for no prefix
+  @Deprecated('Use setTokenHeader')
+  static void setApproovHeader(String header, String? prefix) {
+    setTokenHeader(header, prefix);
+  }
+
+  /// Sets the header that any Approov TraceID value is added on. Deprecated: use setTraceIDHeader
+  /// instead.
+  ///
+  /// @param header is the header to carry the Approov TraceID, or null to disable
+  @Deprecated('Use setTraceIDHeader')
+  static void setApproovTraceIDHeader(String? header) {
+    setTraceIDHeader(header);
+  }
+
+  /// Gets the header used to carry the Approov TraceID, or null if disabled. Deprecated: use
+  /// getTraceIDHeader instead.
+  ///
+  /// @return the header used for the Approov TraceID, or null if disabled
+  @Deprecated('Use getTraceIDHeader')
+  static String? getApproovTraceIDHeader() {
+    return getTraceIDHeader();
   }
 
   /// Enables automatic message signing for outgoing requests. The Approov SDK provides the signing key after a
@@ -958,14 +1075,12 @@ class ApproovService {
 
   /// Snapshot of the mutable runtime configuration, so tests can assert that a
   /// successful (re-)initialization resets every field
-  /// (TESTING_REQUIREMENTS.md §1, "Service-Layer State Only Updated On
-  /// Success") rather than the subset with individual getters.
+  /// rather than the subset with individual getters.
   @visibleForTesting
   static Map<String, Object?> runtimeStateForTesting() => <String, Object?>{
         'approovTokenHeader': _approovTokenHeader,
         'approovTraceIDHeader': _approovTraceIDHeader,
         'approovTokenPrefix': _approovTokenPrefix,
-        'proceedOnNetworkFail': _proceedOnNetworkFail,
         'useApproovStatusIfNoToken': _useApproovStatusIfNoToken,
         'bindingHeader': _bindingHeader,
         'substitutionHeaders': Map<String, String>.of(_substitutionHeaders),
@@ -986,15 +1101,14 @@ class ApproovService {
     _bindingHeader = header;
   }
 
-  /// Sets the service mutator callbacks that customize Approov behavior.
-  ///
-  /// Passing null restores [ApproovServiceMutator.DEFAULT].
+  /// Sets the service mutator that makes the decisions in the Approov flows, such as
+  /// [ApproovServiceMutator.CLOSE_FAILURE] or [ApproovServiceMutator.ALWAYS_PROCEED], or your own
+  /// subclass. Passing null restores [ApproovServiceMutator.DEFAULT], which is CLOSE_FAILURE.
   ///
   /// @param mutator is the mutator implementation, or null to reset to default
   static void setServiceMutator(ApproovServiceMutator? mutator) {
     _serviceMutator = mutator ?? ApproovServiceMutator.DEFAULT;
-    Log.d(
-        "$TAG: Applied ApproovServiceMutator: ${_serviceMutator.runtimeType}");
+    Log.d("$TAG: setServiceMutator $_serviceMutator");
   }
 
   /// Gets the currently configured service mutator.
@@ -1004,37 +1118,14 @@ class ApproovService {
     return _serviceMutator;
   }
 
-  /// Sets interceptor extensions via the legacy API alias.
-  ///
-  /// This method is retained for compatibility and delegates to
-  /// [setServiceMutator].
-  ///
-  /// @param mutator is the mutator implementation, or null to reset to default
-  /// @deprecated Use [setServiceMutator] instead.
-  @Deprecated('Use setServiceMutator instead')
-  static void setApproovInterceptorExtensions(ApproovServiceMutator? mutator) {
-    setServiceMutator(mutator);
-  }
-
-  /// Gets interceptor extensions via the legacy API alias.
-  ///
-  /// This method is retained for compatibility and delegates to
-  /// [getServiceMutator].
-  ///
-  /// @return the active mutator implementation
-  /// @deprecated Use [getServiceMutator] instead.
-  @Deprecated('Use getServiceMutator instead')
-  static ApproovServiceMutator getApproovInterceptorExtensions() {
-    return getServiceMutator();
-  }
-
   /// Adds the name of a header which should be subject to secure strings substitution. This
   /// means that if the header is present then the value will be used as a key to look up a
   /// secure string value which will be substituted into the header value instead. This allows
-  /// easy migration to the use of secure strings. Note that this should be done on initialization
-  /// rather than for every request as it will require a new OkHttpClient to be built. A required
-  /// prefix may be specified to deal with cases such as the use of "Bearer " prefixed before values
-  /// in an authorization header.
+  /// easy migration to the use of secure strings. A required prefix may be specified to deal with
+  /// cases such as the use of "Bearer " prefixed before values in an authorization header. Note that a
+  /// secure string is only substituted into a request sent over https to a token-protected or
+  /// secrets-only API. If the secure string fetch fails and the request proceeds, the fetch status name
+  /// (such as "REJECTED") replaces the placeholder after the prefix.
   ///
   /// @param header is the header to be marked for substitution
   /// @param requiredPrefix is any required prefix to the value being substituted or null if not required
@@ -1056,19 +1147,17 @@ class ApproovService {
 
   /// Adds a query parameter key for automatic secure string substitution.
   ///
-  /// When this key is present in an outgoing URL, the existing value is treated
-  /// as a secure string key and replaced using [substituteQueryParam] before the
-  /// request is opened.
+  /// When this key is present in an outgoing URL, the existing value is treated as a secure string key
+  /// and replaced before the request is opened. Every occurrence of the key in the query is
+  /// substituted. Note that a secure string is only substituted into a request sent over https to a
+  /// token-protected or secrets-only API. If the secure string fetch fails and the request proceeds, the
+  /// fetch status name (such as "REJECTED") becomes the value instead.
   ///
   /// @param key is the query parameter key to register for substitution
   static void addSubstitutionQueryParam(String key) {
     Log.d("$TAG: addSubstitutionQueryParam $key");
-    try {
-      final pattern = RegExp("[\\?&]${RegExp.escape(key)}=([^&;]+)");
-      _substitutionQueryParams[key] = pattern;
-    } on FormatException catch (e) {
-      Log.d("$TAG: addSubstitutionQueryParam $key: ${e.message}");
-    }
+    final pattern = _queryParamPattern(key);
+    if (pattern != null) _substitutionQueryParams[key] = pattern;
   }
 
   /// Removes a query parameter key previously registered for substitution.
@@ -1109,18 +1198,6 @@ class ApproovService {
     _exclusionURLRegexs.remove(urlRegex);
   }
 
-  /// Does nothing. Formerly allowed an Approov fetch operation to be performed as
-  /// early as possible.
-  ///
-  /// @deprecated This method is obsolete and is now a no-op. The underlying Approov
-  /// SDK manages prefetching automatically. Matches the rest of the Approov service
-  /// layer family (e.g. `approov-service-retrofit`, `approov-service-urlsession`).
-  @Deprecated(
-      'This method is obsolete and is now a no-op. The underlying Approov SDK manages prefetching automatically.')
-  static void prefetch() {
-    Log.w("$TAG: prefetch is no longer used and does nothing.");
-  }
-
   /// Performs a precheck to determine if the app will pass attestation. This requires secure
   /// strings to be enabled for the account, although no strings need to be set up. This will
   /// likely require network access so may take some time to complete. It should always be called
@@ -1158,7 +1235,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('fetchSecureString', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
 
     // if we are running in a background isolate then we cannot receive callbacks
@@ -1179,16 +1256,17 @@ class ApproovService {
       Map fetchResultMap = await completer.future;
       fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
         fetchResultMap,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(fetchResult);
       String isolate = _isRootIsolate ? "root" : "background";
       Log.d("$TAG: $isolate precheck: ${fetchResult.tokenFetchStatus.name}");
     } catch (err) {
-      throw ApproovException('$err');
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
     }
 
-    await _invokeMutator(
+    await _invokeMutator("handlePrecheckResult",
         (mutator) => mutator.handlePrecheckResult(fetchResult));
   }
 
@@ -1210,7 +1288,49 @@ class ApproovService {
       Log.d("$TAG: getDeviceID: $deviceID");
       return deviceID;
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
+    }
+  }
+
+  /// Determines if the ApproovService is enabled, which is true once any initialize has succeeded,
+  /// including bypass mode with an empty configuration. This is the same as [isInitialized].
+  ///
+  /// @return true if the service has been enabled by a successful initialize, false otherwise
+  static Future<bool> isApproovServiceEnabled() {
+    return isInitialized();
+  }
+
+  /// Determines if Approov protection is enabled, which is true once the Approov SDK has been initialized
+  /// with a non-empty configuration. It is false before initialization and in bypass mode. This is the
+  /// same as [isApproovEnabled].
+  ///
+  /// @return true if the Approov SDK is initialized and requests are protected, false otherwise
+  static Future<bool> isApproovProtectionEnabled() {
+    return isApproovEnabled();
+  }
+
+  /// Sets an install attributes token to be sent to the server and associated with this particular app
+  /// installation for future Approov token fetches. The token must be signed, within its expiry time and
+  /// bound to the correct device ID for it to be accepted by the server. Calling this method ensures that
+  /// the next call to fetch an Approov token will not use a cached version, so that this information can
+  /// be transmitted to the server.
+  ///
+  /// @param attrs is the signed JWT holding the new install attributes
+  /// @throws ApproovException if the attrs parameter is invalid, or if Approov protection is not enabled
+  static Future<void> setInstallAttributes(String attrs) async {
+    Log.d("$TAG: setInstallAttributes");
+    await _requireInitialized();
+    if (!_isApproovActive) {
+      // bypass mode: there is no active Approov SDK instance to accept the install attributes
+      throw ApproovException("setInstallAttributes: Approov is not enabled");
+    }
+    final Map<String, dynamic> arguments = <String, dynamic>{
+      "attrs": attrs,
+    };
+    try {
+      await _invokeFgMethod('setInstallAttrsInToken', arguments);
+    } catch (err) {
+      throw ApproovException("setInstallAttributes: $err", error: err);
     }
   }
 
@@ -1272,78 +1392,24 @@ class ApproovService {
     }
   }
 
-  /// Gets the last ARC (Attestation Response Code) for the device, if available.
+  /// Gets the Attestation Response Code (ARC) from the most recent token, secure string or custom JWT
+  /// fetch made by this layer, either for a request or by a direct method. It performs no fetch of its
+  /// own, so it can be read after a rejected request to correlate with your backend API. An empty string
+  /// is returned if no fetch has been made, if the last fetch carried no ARC or failed without a result,
+  /// or if ARC is not enabled for the account. Note that it is preferable to obtain the ARC on the server
+  /// side where possible.
   ///
-  /// This triggers an Approov token fetch against one configured protected host (selected from the
-  /// dynamic pin set) to ensure an ARC is obtained. The wildcard pin entry (`*`) is ignored.
-  ///
-  /// @return the ARC string or an empty string if none is available
+  /// @return the ARC of the most recent fetch, or an empty string
   static Future<String> getLastARC() async {
-    Log.i("$TAG: getLastARC invoked");
-    try {
-      await _requireInitialized();
-      final pins = await getPins("public-key-sha256");
-      String? hostname;
-      for (final key in pins.keys) {
-        if (key is String && key != "*") {
-          hostname = key;
-          break;
-        }
-      }
-      if (hostname == null || hostname.isEmpty) {
-        Log.i("$TAG: getLastARC: no host pinning information available");
-        return "";
-      }
-
-      final url = "https://$hostname/";
-      // Avoid relying on platform->Dart callbacks: we only need the final ARC value, so we
-      // always use the background "waitForFetchValue" mechanism which works consistently
-      // across isolates.
-      final fetchResult = await _fetchApproovTokenNoCallback(url);
-      final arc = fetchResult.token.isNotEmpty ? fetchResult.arc : "";
-      Log.i("$TAG: getLastARC: $arc");
-      return arc;
-    } on ApproovException catch (e) {
-      debugPrint('$TAG: getLastARC Approov error: $e');
-      return "";
-    } catch (err) {
-      Log.e("$TAG: getLastARC exception $err");
-      return "";
-    }
+    return _lastARC;
   }
 
-  static Future<ApproovTokenFetchResult> _fetchApproovTokenNoCallback(
-      String url) async {
-    await _requireInitialized();
-    Log.i(
-        "$TAG: _fetchApproovTokenNoCallback invoked: after requireInitialized");
-
-    try {
-      final transactionID = ApproovService.transactionID.toString();
-      ApproovService.transactionID++;
-
-      final Map<String, dynamic> arguments = <String, dynamic>{
-        "transactionID": transactionID,
-        "url": url,
-        "performCallBack": "NO",
-      };
-
-      await _invokeFgMethod('fetchApproovToken', arguments);
-
-      final Map<String, dynamic> waitArgs = <String, dynamic>{
-        "transactionID": transactionID,
-      };
-      final results = await _invokeBgMethod('waitForFetchValue', waitArgs);
-      _configEpoch = results['ConfigEpoch'];
-      return ApproovTokenFetchResult.fromTokenFetchResultMap(
-        results,
-        requestURL: url,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
-        useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
-      );
-    } catch (err) {
-      throw ApproovException('$err');
-    }
+  /// Records the ARC of a fetch result as the most recent one. An empty ARC, or a fetch that failed
+  /// without a result, clears the previous value, as the ARC belongs to the last fetch.
+  ///
+  /// @param fetchResult is the fetch result, or null if the fetch failed without a result
+  static void _recordLastARC(ApproovTokenFetchResult? fetchResult) {
+    _lastARC = (fetchResult != null) ? fetchResult.arc : "";
   }
 
   /// Sets a hash of the given data value into any future Approov tokens obtained in the 'pay' claim. If the data values
@@ -1373,7 +1439,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('setDataHashInToken', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1413,32 +1479,32 @@ class ApproovService {
     // fetch the Approov token
     ApproovTokenFetchResult fetchResult = await _fetchApproovToken(url);
     String isolate = _isRootIsolate ? "root" : "background";
-    Log.d("$TAG: $isolate fetchToken for $url: ${fetchResult.loggableToken}");
+    Log.d(
+        "$TAG: $isolate fetchToken for ${approovLoggableURL(url)}: ${fetchResult.loggableToken}");
 
-    await _invokeMutator(
+    await _invokeMutator("handleFetchTokenResult",
         (mutator) => mutator.handleFetchTokenResult(fetchResult));
     return fetchResult.token;
   }
 
-  /// Gets the signature for the given message. This uses an account specific message signing key that is
-  /// transmitted to the SDK after a successful token fetch if the facility is enabled for the account and
-  /// the token is received from the primary (rather than failover) Approov cloud. Note
-  /// that if the attestation failed then the signing key provided is actually random so that the
-  /// signature will be incorrect. An Approov token should always be included in the message
-  /// being signed and sent alongside this signature to prevent replay attacks.
+  /// Gets the signature for the given message using the account message signing key. Deprecated: use
+  /// getAccountMessageSignature instead.
   ///
-  /// @param the message for which to et the signature
-  /// @return base64 encoded signature of the message, or null if no signing key is available
+  /// @param message is the message whose content is to be signed
+  /// @return base64 encoded signature of the message
   /// @throws ApproovException if there was a problem
-  static Future<String> getMessageSignature(String message) async {
-    Log.d("$TAG: getMessageSignature");
-    await _requireInitialized();
-    if (!_isApproovActive) {
-      // Bypass mode (empty initial config): there is no active Approov SDK
-      // instance to provide a signing key, so reject rather than forwarding
-      // a doomed call to the platform channel.
-      throw ApproovException("Approov is not enabled");
-    }
+  @Deprecated('Use getAccountMessageSignature')
+  static Future<String> getMessageSignature(String message) {
+    return getAccountMessageSignature(message);
+  }
+
+  /// Gets the account message signature from a platform layer that has no getAccountMessageSignature
+  /// method.
+  ///
+  /// @param message is the message whose content is to be signed
+  /// @return base64 encoded signature of the message
+  /// @throws ApproovException if there was a problem
+  static Future<String> _getLegacyMessageSignature(String message) async {
     final Map<String, dynamic> arguments = <String, dynamic>{
       "message": message,
     };
@@ -1447,21 +1513,24 @@ class ApproovService {
           await _invokeFgMethod('getMessageSignature', arguments);
       return messageSignature;
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
-  /// Gets the signature for the given message using the account message signing key. This is a
-  /// convenience alias for [getMessageSignature] that mirrors the native SDK naming and may provide
-  /// clearer intent when working alongside install message signing.
+  /// Gets the signature for the given message using the account message signing key. This key is
+  /// transmitted to the SDK after a successful token fetch if the facility is enabled for the account.
+  /// Note that if the attestation failed then the signing key provided is actually random so that the
+  /// signature will be incorrect. An Approov token should always be included in the message being signed
+  /// and sent alongside this signature to prevent replay attacks.
+  ///
+  /// @param message is the message whose content is to be signed
+  /// @return base64 encoded signature of the message
+  /// @throws ApproovException if there was a problem
   static Future<String> getAccountMessageSignature(String message) async {
     Log.d("$TAG: getAccountMessageSignature");
     await _requireInitialized();
     if (!_isApproovActive) {
-      // Bypass mode (empty initial config): reject here, before either
-      // branch below is reached - this guard is independent of
-      // getMessageSignature's own guard (it must fire before the
-      // MissingPluginException fallback would otherwise delegate to it).
+      // bypass mode: there is no active Approov SDK instance to provide a signing key
       throw ApproovException("Approov is not enabled");
     }
     final Map<String, dynamic> arguments = <String, dynamic>{
@@ -1470,9 +1539,9 @@ class ApproovService {
     try {
       return await _invokeFgMethod('getAccountMessageSignature', arguments);
     } on MissingPluginException {
-      return await getMessageSignature(message);
+      return await _getLegacyMessageSignature(message);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1511,8 +1580,58 @@ class ApproovService {
       // The internal helper signals every failure as StateError, including
       // "not supported on this platform"; surface it in this API's own currency
       // so callers catch one exception type across the whole service layer.
-      throw ApproovException('getInstallMessageSignature: $err');
+      throw ApproovException('getInstallMessageSignature: $err', error: err);
     }
+  }
+
+  /// Gets the current time in milliseconds since the epoch, adjusted by the offset between the device
+  /// clock and the clock of the Approov servers that the SDK learns at each attestation. Before the
+  /// first attestation of the installation it is the device clock. Message signatures take their created
+  /// and expires times from it, so that a device whose clock is wrong still signs within the window your
+  /// backend accepts. Note that this gives the device clock if the server adjusted time is not available.
+  ///
+  /// @return the current time in milliseconds since the epoch, adjusted to the Approov servers' clock
+  /// @throws ApproovException if Approov is not initialized or is in bypass mode
+  static Future<int> getServerAdjustedCurrentTimeMS() async {
+    await _requireInitialized();
+    if (!_isApproovActive) throw ApproovException("Approov is not enabled");
+    return _serverAdjustedTimeMS();
+  }
+
+  /// Gets the server adjusted time from the SDK, using the device clock with one warning if the SDK does
+  /// not give it. Message signing calls this directly, so that it never fails on the time.
+  ///
+  /// @return the current time in milliseconds since the epoch
+  static Future<int> _serverAdjustedTimeMS() async {
+    String reason;
+    try {
+      final time =
+          await _fgChannel.invokeMethod<int>('getServerAdjustedCurrentTimeMS');
+      if ((time != null) && (time > 0)) return time;
+      reason = "no time returned";
+    } on Exception catch (err) {
+      reason = "$err";
+    }
+    final line =
+        "$TAG: getServerAdjustedCurrentTimeMS unavailable, using the device clock: $reason";
+    if (_serverTimeFallbackLogged) {
+      Log.d(line);
+    } else {
+      _serverTimeFallbackLogged = true;
+      Log.w(line);
+    }
+    return DateTime.now().millisecondsSinceEpoch;
+  }
+
+  /// Clears the once per process flags of the message signing logs, so that each test sees the first
+  /// log of a kind at its visible level.
+  @visibleForTesting
+  static void resetMissingSignatureLogsForTesting() {
+    _serverTimeFallbackLogged = false;
+    _installMissingLogged = false;
+    _accountMissingLogged = false;
+    _unsignedLogged = false;
+    _signerAndEnabledSigningLogged = false;
   }
 
   /// Fetches a secure string with the given key. If newDef is not null then a
@@ -1561,7 +1680,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('fetchSecureString', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
 
     // if we are running in a background isolate then we cannot receive callbacks
@@ -1582,18 +1701,19 @@ class ApproovService {
       Map fetchResultMap = await completer.future;
       fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
         fetchResultMap,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(fetchResult);
       String isolate = _isRootIsolate ? "root" : "background";
       Log.d(
           "$TAG: $isolate fetchSecureString $type: $key, ${fetchResult.tokenFetchStatus.name}");
     } catch (err) {
-      throw ApproovException('$err');
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
     }
 
-    await _invokeMutator((mutator) =>
-        mutator.handleFetchSecureStringResult(fetchResult, type, key));
+    await _invokeMutator("handleFetchSecureStringResult",
+        (mutator) => mutator.handleFetchSecureStringResult(fetchResult, type, key));
     return fetchResult.secureString;
   }
 
@@ -1634,7 +1754,7 @@ class ApproovService {
     try {
       await _invokeFgMethod('fetchCustomJWT', arguments);
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
 
     // if we are running in a background isolate then we cannot receive callbacks
@@ -1655,17 +1775,18 @@ class ApproovService {
       Map fetchResultMap = await completer.future;
       fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
         fetchResultMap,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(fetchResult);
       String isolate = _isRootIsolate ? "root" : "background";
       Log.d(
           "$TAG: $isolate fetchCustomJWT: ${fetchResult.tokenFetchStatus.name}");
     } catch (err) {
-      throw ApproovException('$err');
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
     }
 
-    await _invokeMutator(
+    await _invokeMutator("handleFetchCustomJWTResult",
         (mutator) => mutator.handleFetchCustomJWTResult(fetchResult));
 
     // provide the custom JWT
@@ -1688,7 +1809,7 @@ class ApproovService {
       _configEpoch = await _invokeFgMethod('getConfigEpoch');
       return config;
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1719,7 +1840,7 @@ class ApproovService {
       Map pins = await _invokeBgMethod('getPins', arguments);
       return pins;
     } catch (err) {
-      throw ApproovException('$err');
+      throw ApproovException('$err', error: err);
     }
   }
 
@@ -1766,127 +1887,146 @@ class ApproovService {
           ApproovTokenFetchResult.fromTokenFetchResultMap(
         results,
         requestURL: url,
-        proceedOnNetworkFail: _proceedOnNetworkFail,
         useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
       );
+      _recordLastARC(tokenFetchResult);
       return tokenFetchResult;
     } catch (err) {
-      throw ApproovException('$err');
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
     }
   }
 
-  /// Substitutes the given query parameter in the Uri. If no substitution is made then the
-  /// original Uri is returned, otherwise a new one is constructed with the revised query
-  /// parameter value. Since this modifies the Uri itself this must be done before making the
-  /// request. If it is not currently possible to fetch secure strings token due to
-  /// networking issues then ApproovNetworkException is thrown and a user initiated retry of the
-  /// operation should be allowed. ApproovRejectionException may be thrown if the attestation
-  /// fails and secure strings cannot be obtained. Other ApproovExecptions represent a more
-  /// permanent error condition.
+  /// Substitutes the given query parameter in the Uri. Every occurrence of the parameter in the query
+  /// has its value looked up as a secure string key. A value that is a secure string key is replaced by
+  /// the secure string, a value that is not one (UNKNOWN_KEY) is left as it is, and for any other fetch
+  /// status the status name, such as "REJECTED", is written in its place. The rest of the query keeps
+  /// its encoding. If no substitution is made then the original Uri is returned, otherwise a new one is
+  /// constructed. Since this modifies the Uri itself this must be done before making the request.
   ///
   /// @param uri is the Uri being analyzed for substitution
   /// @param queryParameter is the parameter to be potentially substituted
   /// @return Uri passed in, or modified with a new Uri if required
-  /// @throws ApproovException if it is not possible to obtain secure strings for substitution
+  /// @throws ApproovException if there was a problem
   static Future<Uri> substituteQueryParam(
       Uri uri, String queryParameter) async {
     await _requireInitialized();
     if (!_isApproovActive) {
-      // Bypass mode (empty initial config): there is no active Approov SDK
-      // instance to fetch secure strings from. Unlike the "reject" guards
-      // elsewhere in this file, this is a pass-through no-op that returns
-      // the Uri unchanged rather than throwing - this matches what the core
-      // request pipeline (_prepareRequestForApproov) already does when it
-      // uses this same substitution logic internally: in bypass mode it
-      // never reaches this method at all and sends the original URI as-is,
-      // so a direct call here gets the same effective outcome instead of a
-      // throw where the pipeline would have silently skipped.
+      // bypass mode: the Uri is returned unchanged, as the request pipeline does in bypass mode
       Log.d("$TAG: substituteQueryParam skipped in bypass mode");
       return uri;
     }
-    String? queryValue = uri.queryParameters[queryParameter];
-    if (queryValue != null) {
-      // check if the URL matches one of the exclusion regexs and just return the provided Uri if so
-      String url = uri.toString();
-      if (_isExcludedUrl(url)) return uri;
 
-      // setup a Completer for the transaction ID we are going to use
-      Completer<dynamic> completer = new Completer<dynamic>();
-      String transactionID = ApproovService.transactionID.toString();
-      ApproovService.transactionID++;
-      _platformTransactions[transactionID] = completer;
+    // check if the URL matches one of the exclusion regexs and just return the provided Uri if so
+    if (_isExcludedUrl(uri.toString())) return uri;
+    final pattern = _queryParamPattern(queryParameter);
+    if (pattern == null) return uri;
+    return await _substituteQueryOccurrences(
+        uri, queryParameter, pattern, _serviceMutator,
+        isRequestPath: false);
+  }
 
-      // we have found an occurrence of the query parameter to be replaced so we look up the existing
-      // value as a key for a secure string
-      final Map<String, dynamic> arguments = <String, dynamic>{
-        "transactionID": transactionID,
-        "key": queryValue,
-        "newDef": null,
-        "performCallBack": _isRootIsolate ? "YES" : "NO",
-      };
+  /// Creates the pattern that finds a query parameter, whose group 1 is its value. The key is matched as
+  /// a literal string, so that a key such as "a.b" never matches another parameter.
+  ///
+  /// @param key is the query parameter key
+  /// @return the pattern, or null if one cannot be created
+  static RegExp? _queryParamPattern(String key) {
+    try {
+      return RegExp("[\\?&]${RegExp.escape(key)}=([^&;]+)");
+    } on FormatException catch (e) {
+      Log.e("$TAG: query parameter pattern for $key: ${e.message}");
+      return null;
+    }
+  }
 
-      // initiate the secure string fetch in the platform layer
+  /// Substitutes every occurrence of a query parameter in the query of a Uri, looking up each value as
+  /// its own secure string key. The substitution works on the query as it is encoded, so the rest of
+  /// the query keeps its encoding.
+  ///
+  /// @param uri is the Uri to substitute
+  /// @param queryKey is the query parameter key
+  /// @param pattern is the query parameter pattern, whose group 1 is its value
+  /// @param mutator is the service mutator to consult
+  /// @param isRequestPath is true if the substitution is made while a request is processed
+  /// @param requestMutations records the parameters given a secure string, or null if not required
+  /// @param appUri is the URL the app wrote, recorded with the mutations, or null to use uri
+  /// @return the Uri passed in, or a new one with the substitutions
+  /// @throws ApproovException if the mutator aborts the request or there was a problem
+  static Future<Uri> _substituteQueryOccurrences(Uri uri, String queryKey,
+      RegExp pattern, ApproovServiceMutator mutator,
+      {required bool isRequestPath,
+      ApproovRequestMutations? requestMutations,
+      Uri? appUri}) async {
+    if (!uri.hasQuery) return uri;
+
+    // the search runs over the encoded query with a leading '?', so that the first parameter matches
+    var query = "?${uri.query}";
+    var from = 0;
+    var changed = false;
+    var substituted = false;
+    while (true) {
+      final match = pattern.allMatches(query, from).firstOrNull;
+      if (match == null) break;
+
+      // the value follows the separator, the key and the '='
+      final valueStart = match.start + 2 + queryKey.length;
+      final valueEnd = match.end;
+      final encodedValue = match.group(1)!;
+      String key;
       try {
-        await _invokeFgMethod('fetchSecureString', arguments);
-      } catch (err) {
-        throw ApproovException('$err');
+        key = Uri.decodeQueryComponent(encodedValue);
+      } catch (_) {
+        key = encodedValue;
       }
 
-      // if we are running in a background isolate then we cannot receive callbacks
-      // so we must wait on the result, but we do this in the background channel which
-      // uses a background thread so that we don't block the main thread
-      if (!_isRootIsolate) {
-        final Map<String, dynamic> waitArgs = <String, dynamic>{
-          "transactionID": transactionID,
-        };
-        final results = await _invokeBgMethod('waitForFetchValue', waitArgs);
-        completer.complete(results);
-        _platformTransactions.remove(transactionID);
-      }
-
-      // wait for the secure string fetch to complete
-      ApproovTokenFetchResult fetchResult;
-      try {
-        Map fetchResultMap = await completer.future;
-        fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
-          fetchResultMap,
-          requestURL: url,
-          proceedOnNetworkFail: _proceedOnNetworkFail,
-          useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
-        );
-        String isolate = _isRootIsolate ? "root" : "background";
-        Log.d(
-            "$TAG: $isolate substituting query parameter $queryParameter: ${fetchResult.tokenFetchStatus.name}");
-      } catch (err) {
-        throw ApproovException('$err');
-      }
-
-      final shouldSubstitute = await _invokeMutator((mutator) =>
-          mutator.handleInterceptorQueryParamSubstitutionResult(
-              fetchResult, queryParameter));
+      // look up the value as a secure string key
+      final fetchResult = await _fetchSecureStringForRequest(key);
+      String isolate = _isRootIsolate ? "root" : "background";
+      Log.d("$TAG: $isolate substituting query parameter $queryKey: "
+          "${fetchResult.tokenFetchStatus.name}");
+      final shouldSubstitute = await _invokeMutator(
+          "handleInterceptorQueryParamSubstitutionResult",
+          (mutator) => mutator.handleInterceptorQueryParamSubstitutionResult(
+              fetchResult, queryKey),
+          mutator: mutator,
+          isRequestPath: isRequestPath);
       final secureString = fetchResult.secureString;
-      if (shouldSubstitute &&
-          fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS &&
-          secureString != null &&
-          secureString.isNotEmpty) {
-        // perform a query substitution
-        Map<String, String> updatedParams =
-            Map<String, String>.from(uri.queryParameters);
-        updatedParams[queryParameter] = secureString;
-        return uri.replace(queryParameters: updatedParams);
-      } else if (shouldSubstitute && secureString != null) {
-        // An empty secure string would rewrite the parameter to `key=`, losing the
-        // placeholder the backend needs to see. TESTING_REQUIREMENTS §2 "Missing
-        // Artifacts Fallback": leave it untouched. Warning rather than debug, for
-        // the reason given at the header substitution site.
-        Log.w("$TAG: query substitution for $queryParameter skipped, the secure "
-            "string is empty - the placeholder is left in place");
+      final failureStatus = _failureStatusValue(fetchResult);
+      String? replacement;
+      if (shouldSubstitute && (secureString != null) && secureString.isNotEmpty) {
+        replacement = Uri.encodeQueryComponent(secureString);
+        substituted = true;
+      } else if (shouldSubstitute && (secureString != null)) {
+        // an empty secure string is not a value, so the placeholder is kept
+        Log.w("$TAG: Secure string not substituted in query parameter $queryKey: "
+            "empty secure string, placeholder left");
+      } else if (failureStatus != null) {
+        Log.d("$TAG: Secure string not substituted in query parameter $queryKey: "
+            "secure string fetch status $failureStatus, status sent in its place");
+        replacement = failureStatus;
       } else {
-        _logSubstitutionSkipped(
-            'query substitution for $queryParameter', fetchResult);
+        Log.d("$TAG: Secure string not substituted in query parameter $queryKey: "
+            "${fetchResult.tokenFetchStatus.name}, placeholder left");
+      }
+
+      // replace this occurrence and continue after it
+      if (replacement != null) {
+        query = query.substring(0, valueStart) +
+            replacement +
+            query.substring(valueEnd);
+        from = valueStart + replacement.length;
+        changed = true;
+      } else {
+        from = valueEnd;
       }
     }
-    return uri;
+    if (!changed) return uri;
+    if (substituted && (requestMutations != null)) {
+      requestMutations.addSubstitutionQueryParamKey(
+          queryKey, (appUri ?? uri).toString());
+    }
+    return uri.replace(query: query.substring(1));
   }
 
   /// Prepares request mutation and pinning decisions before opening a request.
@@ -1896,90 +2036,114 @@ class ApproovService {
   ///
   /// @param method is the HTTP request method
   /// @param uri is the original request URI
+  /// @param mutator is the service mutator that governs the request, or null for the current one
+  /// @param substituteQueryParams is false to leave the query of the URI as it is
   /// @return preparation payload with effective URI and processing decisions
   /// @throws ApproovException if preparation callbacks fail
   static Future<_ApproovRequestPreparation> _prepareRequestForApproov(
-      String method, Uri uri) async {
-    await _requireInitialized();
-    if (!_isApproovActive) {
-      // Bypass mode (empty initial config): skip Approov entirely for this
-      // real request. The mutator is deliberately never consulted for either
+      String method, Uri uri,
+      {ApproovServiceMutator? mutator, bool substituteQueryParams = true}) async {
+    if (!(await _awaitProtectionForRequest())) {
+      // Before initialization or in bypass mode (empty initial config): skip
+      // Approov entirely for this real request. The mutator is deliberately never consulted for either
       // gate here - a custom ApproovServiceMutator must not be able to
       // re-enable token processing or pinning while running without a real
       // Approov config, so both flags are forced to false before any call
       // into _invokeMutator.
       return _ApproovRequestPreparation(
         uri: uri,
+        appUri: uri,
         shouldProcessApproov: false,
         shouldApplyPinning: false,
         requestMutations: ApproovRequestMutations(),
+        mutator: mutator ?? _serviceMutator,
       );
     }
+
+    // the mutator in force now governs the whole request
+    final serviceMutator = mutator ?? _serviceMutator;
     final snapshot = _requestSnapshotFromUri(method, uri, const {});
     final shouldProcessApproov = await _invokeMutator(
-        (mutator) => mutator.handleInterceptorShouldProcessRequest(snapshot));
+        "handleInterceptorShouldProcessRequest",
+        (mutator) => mutator.handleInterceptorShouldProcessRequest(snapshot),
+        mutator: serviceMutator,
+        isRequestPath: true);
     final shouldApplyPinning = await _invokeMutator(
-        (mutator) => mutator.handlePinningShouldProcessRequest(snapshot));
+        "handlePinningShouldProcessRequest",
+        (mutator) => mutator.handlePinningShouldProcessRequest(snapshot),
+        mutator: serviceMutator,
+        isRequestPath: true);
 
     final requestMutations = ApproovRequestMutations();
     var effectiveUri = uri;
-    if (shouldProcessApproov && _substitutionQueryParams.isNotEmpty) {
-      // Query substitution has to happen before the request is opened, because
-      // dart:io fixes the URI at openUrl() time - so it runs ahead of the token
-      // fetch that would otherwise classify the URL. Classify it here instead:
-      // a URL the SDK does not protect must not have a secure string resolved
-      // into it (TESTING_REQUIREMENTS §2 "Unprotected Request Processing"), or
-      // the secret travels to a host Approov neither tokenizes nor pins. The
-      // fetch result is discarded; the SDK caches the token, so the later fetch
-      // in _updateRequest is served from that cache.
-      bool? isProtected; // classified lazily, and only once per request
-      for (final entry in _substitutionQueryParams.entries) {
-        final queryKey = entry.key;
-        if (!effectiveUri.queryParameters.containsKey(queryKey)) continue;
-        isProtected ??= await _isUrlApproovProtected(effectiveUri.toString());
-        if (!isProtected) break;
-        final originalUri = effectiveUri;
-        effectiveUri = await substituteQueryParam(effectiveUri, queryKey);
-        if (effectiveUri.toString() != originalUri.toString()) {
-          requestMutations.addSubstitutionQueryParamKey(
-              queryKey, originalUri.toString());
-        }
-      }
+    if (shouldProcessApproov &&
+        substituteQueryParams &&
+        _substitutionQueryParams.isNotEmpty) {
+      effectiveUri = await _substituteQueryParamsBeforeOpen(
+          uri, serviceMutator, requestMutations);
     }
 
     return _ApproovRequestPreparation(
       uri: effectiveUri,
+      appUri: uri,
       shouldProcessApproov: shouldProcessApproov,
       shouldApplyPinning: shouldApplyPinning,
       requestMutations: requestMutations,
+      mutator: serviceMutator,
     );
   }
 
-  /// Reports whether the Approov SDK has positively confirmed that it protects
-  /// [url], so pre-open query substitution can be suppressed otherwise.
+  /// Substitutes the query parameters registered with addSubstitutionQueryParam in the URL of a request
+  /// before it is opened, as dart:io fixes the URL when the request is opened. The URL the app wrote is
+  /// classified with a token fetch first, as a secure string is only substituted for a token-protected
+  /// (SUCCESS) or secrets-only (UNPROTECTED_URL) API over https. The SDK caches the token, so the later
+  /// fetch for the request is served from that cache.
   ///
-  /// Only `SUCCESS` counts as confirmation. `UNPROTECTED_URL` and `UNKNOWN_URL`
-  /// are the statuses this exists to catch, and every other outcome - a network
-  /// failure, a rejection, an internal error, a thrown exception - is
-  /// inconclusive about whether the host is protected, so it is treated as "do
-  /// not substitute". That is fail-closed by design: a secure string must never
-  /// be resolved into a request bound for a host that may not be protected.
-  ///
-  /// Only the classification is used here. The request itself still proceeds and
-  /// is judged by the mutator in [_updateRequest], which fetches the token again
-  /// and gets it from the SDK's cache.
-  static Future<bool> _isUrlApproovProtected(String url) async {
-    try {
-      final status = (await _fetchApproovToken(url)).tokenFetchStatus;
-      if (status == ApproovTokenFetchStatus.SUCCESS) return true;
-      Log.d("$TAG: query substitution skipped, the URL is not confirmed "
-          "protected: ${status.name}");
-      return false;
-    } catch (err) {
-      Log.e(
-          "$TAG: query substitution skipped, could not classify the URL: $err");
-      return false;
+  /// @param uri is the URL the app wrote
+  /// @param mutator is the service mutator that governs the request
+  /// @param requestMutations records the parameters given a secure string
+  /// @return the URL to open
+  /// @throws ApproovException if the mutator aborts the request or there was a problem
+  static Future<Uri> _substituteQueryParamsBeforeOpen(Uri uri,
+      ApproovServiceMutator mutator, ApproovRequestMutations requestMutations) async {
+    // find the substitution query parameters the query carries
+    if (!uri.hasQuery) return uri;
+    final query = "?${uri.query}";
+    final present = <String, RegExp>{};
+    for (final entry in _substitutionQueryParams.entries) {
+      if (entry.value.hasMatch(query)) present[entry.key] = entry.value;
     }
+    if (present.isEmpty) return uri;
+
+    // classify the URL, leaving every placeholder if it may not receive secure strings
+    String? reason;
+    ApproovTokenFetchStatus? status;
+    if (uri.scheme != "https") {
+      reason = "request is not https";
+    } else {
+      try {
+        status = (await _fetchApproovToken(uri.toString())).tokenFetchStatus;
+        reason = _undeliveredReason(uri, status);
+      } catch (err) {
+        reason = "token fetch failed: $err";
+      }
+    }
+    if (reason != null) {
+      for (final queryKey in present.keys) {
+        _logPlaceholderLeft(uri, status, "Secure string not substituted in query parameter $queryKey: "
+            "$reason, placeholder left");
+      }
+      return uri;
+    }
+
+    // substitute every occurrence of each parameter
+    var effectiveUri = uri;
+    for (final entry in present.entries) {
+      effectiveUri = await _substituteQueryOccurrences(
+          effectiveUri, entry.key, entry.value, mutator,
+          isRequestPath: true, requestMutations: requestMutations, appUri: uri);
+    }
+    return effectiveUri;
   }
 
   /// Test-only accessor for [_prepareRequestForApproov].
@@ -1993,42 +2157,43 @@ class ApproovService {
     return _prepareRequestForApproov(method, uri);
   }
 
-  /// Adds Approov to the given request by adding the Approov token in a header. If a binding header has been specified
-  /// then this should be available. If it is not currently possible to fetch an Approov token (typically due to no or
-  /// poor network) then an ApproovNetworkException is thrown and a later retry should be made. Other failures will
-  /// result in an ApproovException. Note that if substitution headers have been setup then this method also examines
-  /// the headers and remaps them to the substituted value if they correspond to a secure string set in Approov. Note that
-  // in this  case it is possible for the method to fail with an ApproovRejectionException, which may provide additional
-  /// information about the reason for the rejection.
+  /// Adds Approov to the given request. An Approov token is fetched for the URL the app wrote and the
+  /// protection its status allows is applied: on a token-protected API (SUCCESS) the token and trace
+  /// headers, the secure strings and any message signature; and on a failure status the service mutator
+  /// lets proceed the token header with an empty token or the status and any trace header. A `BAD_URL`
+  /// failure, or a failure for a host that is not an Approov API domain, leaves the request untouched,
+  /// unless the mutator aborts it.
   ///
   /// @param request is the HttpClientRequest to which Approov is being added
   /// @param pendingBodyBytes holds any buffered body bytes available before the request is sent, or null for streaming
-  /// @throws ApproovException if it is not possible to obtain an Approov token or perform required header substitutions
+  /// @param shouldProcessApproov is true if the request is to be processed
+  /// @param requestMutations records the changes made to the request
+  /// @param mutator is the service mutator the request was first processed with, or null for the current one
+  /// @param appUri is the URL the app wrote, before any query substitution, or null to use the request URL
+  /// @throws ApproovException if the request is to be aborted
   static Future<void> _updateRequest(
       HttpClientRequest request, Uint8List? pendingBodyBytes,
       {required bool shouldProcessApproov,
-      required ApproovRequestMutations requestMutations}) async {
-    await _requireInitialized();
+      required ApproovRequestMutations requestMutations,
+      ApproovServiceMutator? mutator,
+      Uri? appUri,
+      int? notApiDomainEpoch}) async {
     if (!shouldProcessApproov) return;
+    final serviceMutator = mutator ?? _serviceMutator;
 
-    // update the data hash based on any token binding header that is present
-    String? bindingHeader = _bindingHeader;
-    if (bindingHeader != null) {
-      String? headerValue = request.headers.value(bindingHeader);
-      if (headerValue != null) await setDataHashInToken(headerValue);
-    }
-
-    // request an Approov token for the full request URL
+    // request an Approov token for the URL the app wrote, bound to the value of any token binding header
     final stopWatch = Stopwatch();
     stopWatch.start();
-    final Uri requestUri = request.uri;
+    final Uri requestUri = appUri ?? request.uri;
     final String host = requestUri.host;
     final String requestUrl = requestUri.toString();
-    ApproovTokenFetchResult fetchResult = await _fetchApproovToken(requestUrl);
+    ApproovTokenFetchResult fetchResult =
+        await _bindAndFetchToken(request, requestUrl);
 
     // provide information about the obtained token or error (note "approov token -check" can
     // be used to check the validity of the token and if you use token annotations they
-    // will appear here to determine why a request is being rejected)
+    // will appear here to determine why a request is being rejected), only at debug level as the
+    // loggable token carries the device ID
     String isolate = _isRootIsolate ? "root" : "background";
     Log.d(
         "$TAG: $isolate updateRequest for $host: ${fetchResult.loggableToken}, ${stopWatch.elapsedMilliseconds}ms");
@@ -2041,114 +2206,163 @@ class ApproovService {
       Log.d("$TAG: $isolate updateRequest, dynamic configuration update");
     }
 
-    final continueProcessing = await _invokeMutator((mutator) =>
-        mutator.handleInterceptorFetchTokenResult(fetchResult, requestUrl));
-    if (!continueProcessing) {
-      await _invokeMutator((mutator) =>
-          mutator.handleInterceptorProcessedRequest(request, requestMutations));
+    // the token fetch status decides the channel: SUCCESS is a token-protected API, UNPROTECTED_URL a
+    // secrets-only API, UNKNOWN_URL a host not added to Approov and every other status a failure
+    final status = fetchResult.tokenFetchStatus;
+    final bool tokenProtected = (status == ApproovTokenFetchStatus.SUCCESS);
+    final bool secretsOnly = (status == ApproovTokenFetchStatus.UNPROTECTED_URL);
+    final bool failure = !tokenProtected &&
+        !secretsOnly &&
+        (status != ApproovTokenFetchStatus.UNKNOWN_URL);
+    if (failure && !(await _isApproovApiHost(host))) {
+      // a failure status says nothing about the host, so a host that is not an Approov API domain is
+      // treated like UNKNOWN_URL and the request is sent untouched; the hook is still consulted so that
+      // an app's own mutator may abort it, while the standard decisions never do
+      try {
+        await _invokeMutator(
+            "handleInterceptorFetchTokenResult",
+            (mutator) =>
+                mutator.handleInterceptorFetchTokenResult(fetchResult, requestUrl),
+            mutator: serviceMutator,
+            isRequestPath: true);
+      } on ApproovException catch (err) {
+        if (!isApproovStandardDecision(err)) rethrow;
+        Log.d("$TAG: handleInterceptorFetchTokenResult: abort ignored for $host, "
+            "not an Approov API domain");
+      }
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}, not an Approov API domain, "
+          "proceeding untouched");
+      return;
+    }
+    final bool proceedWithHeaders = await _invokeMutator(
+        "handleInterceptorFetchTokenResult",
+        (mutator) =>
+            mutator.handleInterceptorFetchTokenResult(fetchResult, requestUrl),
+        mutator: serviceMutator,
+        isRequestPath: true);
+    if (status == ApproovTokenFetchStatus.UNKNOWN_URL) {
+      // a host not added to Approov has nothing added or substituted, whatever the mutator decided
+      _logUndeliveredHeaders(request, requestUri, status);
+      return;
+    }
+    if (failure && !proceedWithHeaders) {
+      // the mutator decided to send the request untouched on a failure status, so it also carries no
+      // secure strings
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}, proceeding with no Approov header");
+      _logUndeliveredHeaders(request, requestUri, status);
+      return;
+    }
+    if ((status == ApproovTokenFetchStatus.BAD_URL) ||
+        (requestUri.scheme.toLowerCase() != "https")) {
+      // the SDK does not protect this URL, or the URL is not https, so a request that proceeds is sent
+      // as the app wrote it: no token or trace header, no secure string and no signature
+      final arc = fetchResult.arc.isEmpty ? "" : ", ARC ${fetchResult.arc}";
+      final reasons = fetchResult.rejectionReasons.isEmpty
+          ? ""
+          : ", reasons ${fetchResult.rejectionReasons}";
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}$arc$reasons, "
+          "proceeding with no Approov header");
+      _logUndeliveredHeaders(request, requestUri, status);
       return;
     }
 
-    final statusFallbackValue = _statusFallbackHeaderValue(fetchResult);
-    _applyTokenFetchResultHeaders(
-      (name, value) =>
-          request.headers.set(name, value, preserveHeaderCase: true),
-      fetchResult,
-      requestMutations,
-    );
-    if (statusFallbackValue != null &&
-        requestMutations.tokenHeaderKey != null) {
-      Log.d(
-          "$TAG: $isolate updateRequest no Approov token for $host, "
-          "${requestMutations.tokenHeaderKey} set to fetch status $statusFallbackValue");
+    // a connection made while the host was not an Approov API domain is not pinned, so if a later
+    // configuration made the host an API domain then nothing that the package adds may go over it; the
+    // mutator decides the request as it decides BAD_URL, so it is not sent (and a retry gets a new
+    // connection that is set up for the pins) or it is sent as the app wrote it
+    if ((notApiDomainEpoch != null) &&
+        (notApiDomainEpoch != _configEpoch) &&
+        await _isApproovApiHost(host)) {
+      final unpinnedFailure = ApproovNetworkException(
+          "Approov configuration changed for $host after its connection was made, retry the request");
+      if (requestMutations.substitutionQueryParamKeys.isNotEmpty) {
+        // the URL carries a secure string, so the request cannot be sent as the app wrote it
+        Log.w("$TAG: $host became an Approov API domain after its connection was made without pins, "
+            "so the request is not sent");
+        throw unpinnedFailure;
+      }
+      try {
+        await _invokeMutator(
+            "handleInterceptorFetchTokenResult",
+            (mutator) => mutator.handleInterceptorFetchTokenResult(
+                _badUrlResult(fetchResult), requestUrl),
+            mutator: serviceMutator,
+            isRequestPath: true);
+      } on ApproovException catch (err) {
+        if (!isApproovStandardDecision(err)) rethrow;
+        Log.w("$TAG: $host became an Approov API domain after its connection was made without pins, "
+            "so the request is not sent");
+        throw unpinnedFailure;
+      }
+      Log.w("$TAG: $host became an Approov API domain after its connection was made without pins, "
+          "so the request is sent with no Approov header");
+      _logUndeliveredHeaders(request, requestUri, ApproovTokenFetchStatus.BAD_URL);
+      return;
+    }
+    if (failure) {
+      Log.d("$TAG: Approov token fetch for $host: ${status.name}, " +
+          (_useApproovStatusIfNoToken
+              ? "proceeding with the status in the token header"
+              : "proceeding with an empty token header"));
     }
 
-    // we now deal with any header substitutions, which may require further fetches but these
-    // should be using cached results
-    for (MapEntry entry in _substitutionHeaders.entries) {
-      String header = entry.key;
-      String prefix = entry.value;
-      String? value = request.headers.value(header);
-      if ((value != null) &&
-          value.startsWith(prefix) &&
-          (value.length > prefix.length)) {
-        // setup a Completer for the transaction ID we are going to use
-        Completer<dynamic> completer = new Completer<dynamic>();
-        String transactionID = ApproovService.transactionID.toString();
-        ApproovService.transactionID++;
-        _platformTransactions[transactionID] = completer;
+    // add the token and trace headers on any request the mutator lets proceed with them, but none on a
+    // secrets-only request
+    if (proceedWithHeaders && !secretsOnly) {
+      _applyTokenFetchResultHeaders(
+        (name, value) =>
+            request.headers.set(name, value, preserveHeaderCase: true),
+        fetchResult,
+        requestMutations,
+      );
+    }
 
-        // setup the arguments to perform a request to get the secure string for the header value
-        final Map<String, dynamic> arguments = <String, dynamic>{
-          "transactionID": transactionID,
-          "key": value.substring(prefix.length),
-          "newDef": null,
-          "performCallBack": _isRootIsolate ? "YES" : "NO",
-        };
-
-        // initiate the secure string fetch in the platform layer
-        try {
-          await _invokeFgMethod('fetchSecureString', arguments);
-        } catch (err) {
-          throw ApproovException('$err');
+    // we now deal with any header substitutions, which may require further fetches but these should be
+    // using cached results. A secure string is only substituted on a token-protected or secrets-only API
+    // over https. A failed fetch puts its status in place of the placeholder, as evidence for the backend.
+    final String? undelivered = _undeliveredReason(request.uri, status);
+    if (undelivered != null) {
+      _logUndeliveredHeaders(request, request.uri, status);
+    } else {
+      for (final entry in _substitutionHeaders.entries) {
+        final String header = entry.key;
+        final String prefix = entry.value;
+        final String? value = request.headers.value(header);
+        if ((value == null) ||
+            !value.startsWith(prefix) ||
+            (value.length <= prefix.length)) {
+          continue;
         }
-
-        // if we are running in a background isolate then we cannot receive callbacks
-        // so we must wait on the result, but we do this in the background channel which
-        // uses a background thread so that we don't block the main thread
-        if (!_isRootIsolate) {
-          final Map<String, dynamic> waitArgs = <String, dynamic>{
-            "transactionID": transactionID,
-          };
-          final results = await _invokeBgMethod('waitForFetchValue', waitArgs);
-          completer.complete(results);
-          _platformTransactions.remove(transactionID);
-        }
-
-        // wait for the secure string fetch to complete
-        ApproovTokenFetchResult secureStringFetchResult;
-        try {
-          Map fetchResultMap = await completer.future;
-          secureStringFetchResult =
-              ApproovTokenFetchResult.fromTokenFetchResultMap(
-            fetchResultMap,
-            requestURL: requestUrl,
-            proceedOnNetworkFail: _proceedOnNetworkFail,
-            useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
-          );
-          String isolate = _isRootIsolate ? "root" : "background";
-          Log.d(
-              "$TAG: $isolate updateRequest substituting header $header: ${secureStringFetchResult.tokenFetchStatus.name}");
-        } catch (err) {
-          throw ApproovException('$err');
-        }
-
-        final shouldSubstitute = await _invokeMutator((mutator) =>
-            mutator.handleInterceptorHeaderSubstitutionResult(
-                secureStringFetchResult, header));
+        final secureStringFetchResult =
+            await _fetchSecureStringForRequest(value.substring(prefix.length));
+        Log.d(
+            "$TAG: $isolate updateRequest substituting header $header: ${secureStringFetchResult.tokenFetchStatus.name}");
+        final shouldSubstitute = await _invokeMutator(
+            "handleInterceptorHeaderSubstitutionResult",
+            (mutator) => mutator.handleInterceptorHeaderSubstitutionResult(
+                secureStringFetchResult, header),
+            mutator: serviceMutator,
+            isRequestPath: true);
         final secureString = secureStringFetchResult.secureString;
-        if (shouldSubstitute &&
-            secureStringFetchResult.tokenFetchStatus ==
-                ApproovTokenFetchStatus.SUCCESS &&
-            secureString != null &&
-            secureString.isNotEmpty) {
+        final failureStatus = _failureStatusValue(secureStringFetchResult);
+        if (shouldSubstitute && (secureString != null) && secureString.isNotEmpty) {
           // substitute the header value
-          final substitutedValue = prefix + secureString;
           request.headers
-              .set(header, substitutedValue, preserveHeaderCase: true);
+              .set(header, prefix + secureString, preserveHeaderCase: true);
           requestMutations.addSubstitutionHeaderKey(header);
-        } else if (shouldSubstitute && secureString != null) {
-          // An empty secure string is not a value: overwriting here would leave an
-          // empty or prefix-only header, which TESTING_REQUIREMENTS §2 "Missing
-          // Artifacts Fallback" forbids. The placeholder stays in place, matching
-          // approov-service-retrofit. Logged at warning, not debug: the default
-          // logging level is WARNING, so a debug line is invisible in the field and
-          // the placeholder would travel with no signal at all.
-          Log.w("$TAG: header substitution for $header skipped, the secure "
-              "string is empty - the placeholder is left in place");
+        } else if (shouldSubstitute && (secureString != null)) {
+          // an empty secure string is not a value, so the placeholder is kept
+          Log.w("$TAG: Secure string not substituted in header $header: empty secure string, "
+              "placeholder left");
+        } else if (failureStatus != null) {
+          // the failure status replaces the placeholder, after any required prefix
+          Log.d("$TAG: Secure string not substituted in header $header: secure string fetch status "
+              "$failureStatus, status sent in its place");
+          request.headers
+              .set(header, prefix + failureStatus, preserveHeaderCase: true);
         } else {
-          _logSubstitutionSkipped(
-              'header substitution for $header', secureStringFetchResult);
+          Log.d("$TAG: Secure string not substituted in header $header: "
+              "${secureStringFetchResult.tokenFetchStatus.name}, placeholder left");
         }
       }
     }
@@ -2157,28 +2371,187 @@ class ApproovService {
     // come from the token itself: install signing is verified against the public key
     // carried in the Approov token, and account signing uses the `mskid` claim inside
     // it. A SUCCESS with an empty token therefore has neither, so signing headers
-    // would be unverifiable by any backend (TESTING_REQUIREMENTS §2 "Missing
-    // Artifacts Fallback": sign only when the required artifacts exist). Skipping is
+    // would be unverifiable by any backend (sign only when the required artifacts exist). Skipping is
     // the fail-open outcome the layer already applies elsewhere in the signing flow.
-    if (_messageSigning != null &&
-        fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS) {
+    MessageSigningStep? signingStep;
+    if (fetchResult.tokenFetchStatus == ApproovTokenFetchStatus.SUCCESS) {
       if (fetchResult.token.isEmpty) {
         Log.d("$TAG: message signing skipped, the token fetch succeeded without a "
             "token so neither the install public key nor the account mskid is available");
       } else {
-        await _applyMessageSigning(request, pendingBodyBytes);
+        signingStep = (signing) => _applyMessageSigning(
+            request, pendingBodyBytes, signing, requestMutations);
+        setSigningStep(requestMutations, signingStep);
       }
     }
 
-    await _invokeMutator((mutator) =>
-        mutator.handleInterceptorProcessedRequest(request, requestMutations));
+    // the request is signed after the processed-request hook, so that the signature covers its changes,
+    // by an ApproovDefaultMessageSigning service mutator in its hook or otherwise here
+    MessageSigningStep? untakenStep;
+    try {
+      await _invokeMutator(
+          "handleInterceptorProcessedRequest",
+          (mutator) =>
+              mutator.handleInterceptorProcessedRequest(request, requestMutations),
+          mutator: serviceMutator,
+          isRequestPath: true);
+    } finally {
+      untakenStep = takeSigningStep(requestMutations);
+    }
+    await _applyEnabledMessageSigning(signingStep, untakenStep);
   }
 
-  static Future<void> _applyMessageSigning(
-      HttpClientRequest request, Uint8List? pendingBodyBytes) async {
+  /// Signs a request with the configuration of enableMessageSigning, unless a service mutator has
+  /// already signed it, in which case the service mutator wins and a warning is logged once.
+  ///
+  /// @param signingStep is the signing step of the request, or null if it is not to be signed
+  /// @param untakenStep is the signing step if no service mutator took it, or null otherwise
+  /// @throws ApproovException if a required body digest cannot be generated or an algorithm is unsupported
+  static Future<void> _applyEnabledMessageSigning(
+      MessageSigningStep? signingStep, MessageSigningStep? untakenStep) async {
     final messageSigning = _messageSigning;
-    if (messageSigning == null) return;
+    if ((signingStep == null) || (messageSigning == null)) return;
+    if (untakenStep != null) {
+      await untakenStep(messageSigning);
+    } else if (!_signerAndEnabledSigningLogged) {
+      _signerAndEnabledSigningLogged = true;
+      Log.w("$TAG: Message signing: both ApproovDefaultMessageSigning and enableMessageSigning "
+          "are configured, signing with the service mutator only");
+    }
+  }
 
+  /// Fetches the token for a request, bound to the value of the token binding header if the request
+  /// carries it. The SDK holds one binding value for the process, so setting the value and fetching the
+  /// token are done under a lock, as otherwise two requests binding different values could each get a
+  /// token bound to the value of the other. Requests without a binding value fetch concurrently.
+  ///
+  /// @param request is the request that may carry the binding header
+  /// @param url is the URL to fetch the token for
+  /// @return the fetch result
+  /// @throws ApproovException if there was a problem
+  static Future<ApproovTokenFetchResult> _bindAndFetchToken(
+      HttpClientRequest request, String url) async {
+    final String? bindingHeader = _bindingHeader;
+    final String? bindingValue =
+        (bindingHeader != null) ? request.headers[bindingHeader]?.last : null;
+    if (bindingValue == null) return await _fetchApproovToken(url);
+
+    // set the binding value and fetch the token, holding the lock across the two SDK calls only
+    return await _bindingMutex.protect(() async {
+      await setDataHashInToken(bindingValue);
+      return await _fetchApproovToken(url);
+    });
+  }
+
+  /// Gets a copy of a token fetch result with the status `BAD_URL` and no token, for the mutator to decide
+  /// a request on a connection that is not pinned for its host.
+  ///
+  /// @param fetchResult is the token fetch result of the request
+  /// @return the copy
+  static ApproovTokenFetchResult _badUrlResult(
+      ApproovTokenFetchResult fetchResult) {
+    return ApproovTokenFetchResult(
+      tokenFetchStatus: ApproovTokenFetchStatus.BAD_URL,
+      token: "",
+      secureString: fetchResult.secureString,
+      arc: fetchResult.arc,
+      rejectionReasons: fetchResult.rejectionReasons,
+      isConfigChanged: fetchResult.isConfigChanged,
+      isForceApplyPins: fetchResult.isForceApplyPins,
+      measurementConfig: fetchResult.measurementConfig,
+      loggableToken: fetchResult.loggableToken,
+      traceID: fetchResult.traceID,
+      requestURL: fetchResult.requestURL,
+      useApproovStatusIfNoToken: fetchResult.useApproovStatusIfNoToken,
+    );
+  }
+
+  /// Logs by name each substitution header a request carries that is left unchanged because the request
+  /// may not receive secure strings. A value is never logged.
+  ///
+  /// @param request is the request carrying any placeholders
+  /// @param uri is the request URL
+  /// @param status is the token fetch status
+  static void _logUndeliveredHeaders(
+      HttpClientRequest request, Uri uri, ApproovTokenFetchStatus status) {
+    final reason = _undeliveredReason(uri, status);
+    if (reason == null) return;
+    for (final entry in _substitutionHeaders.entries) {
+      final value = request.headers.value(entry.key);
+      if ((value != null) &&
+          value.startsWith(entry.value) &&
+          (value.length > entry.value.length)) {
+        _logPlaceholderLeft(uri, status, "Secure string not substituted in header ${entry.key}: $reason, "
+            "placeholder left");
+      }
+    }
+  }
+
+  /// Fetches a secure string for the substitution of a header or query parameter of a request.
+  ///
+  /// @param key is the secure string key
+  /// @return the fetch result
+  /// @throws ApproovException if there was a problem
+  static Future<ApproovTokenFetchResult> _fetchSecureStringForRequest(
+      String key) async {
+    // setup a Completer for the transaction ID we are going to use
+    Completer<dynamic> completer = new Completer<dynamic>();
+    String transactionID = ApproovService.transactionID.toString();
+    ApproovService.transactionID++;
+    _platformTransactions[transactionID] = completer;
+
+    // setup the arguments to perform a request to get the secure string
+    final Map<String, dynamic> arguments = <String, dynamic>{
+      "transactionID": transactionID,
+      "key": key,
+      "newDef": null,
+      "performCallBack": _isRootIsolate ? "YES" : "NO",
+    };
+    try {
+      // initiate the secure string fetch in the platform layer
+      await _invokeFgMethod('fetchSecureString', arguments);
+
+      // if we are running in a background isolate then we cannot receive callbacks so we must wait on
+      // the result, but we do this in the background channel which uses a background thread so that we
+      // don't block the main thread
+      if (!_isRootIsolate) {
+        final Map<String, dynamic> waitArgs = <String, dynamic>{
+          "transactionID": transactionID,
+        };
+        final results = await _invokeBgMethod('waitForFetchValue', waitArgs);
+        completer.complete(results);
+        _platformTransactions.remove(transactionID);
+      }
+
+      // wait for the secure string fetch to complete
+      Map fetchResultMap = await completer.future;
+      final fetchResult = ApproovTokenFetchResult.fromTokenFetchResultMap(
+        fetchResultMap,
+        useApproovStatusIfNoToken: _useApproovStatusIfNoToken,
+      );
+      _recordLastARC(fetchResult);
+      return fetchResult;
+    } catch (err) {
+      _platformTransactions.remove(transactionID);
+      _recordLastARC(null);
+      throw ApproovException('$err', error: err);
+    }
+  }
+
+  /// Signs a request with the signatures configured for its host, adding them as the members of the
+  /// Signature and Signature-Input headers. A signature that cannot be produced is left out, and the
+  /// request proceeds unsigned if none is produced, since the backend is the enforcement point.
+  ///
+  /// @param request is the request to sign
+  /// @param pendingBodyBytes holds any buffered body bytes, or null for streaming
+  /// @param messageSigning is the message signing configuration
+  /// @param requestMutations is the protection applied to the request
+  /// @throws ApproovException if a required body digest cannot be generated or an algorithm is unsupported
+  static Future<void> _applyMessageSigning(
+      HttpClientRequest request,
+      Uint8List? pendingBodyBytes,
+      ApproovMessageSigning messageSigning,
+      ApproovRequestMutations requestMutations) async {
     try {
       // Header mutations are staged and applied to the live request only after
       // the whole signing flow succeeds, so a fail-open exit leaves the request
@@ -2215,34 +2588,90 @@ class ApproovService {
           stagedHeaders.putIfAbsent(key, () => <String>[]).add(value);
         },
       );
+      setTraceIDHeaderName(context, requestMutations.traceIDHeaderKey);
+
+      // the created and expires parameters take the server adjusted time, which is only fetched if needed
+      final factory = factoryForHost(messageSigning, request.uri.host);
+      if (factory == null) {
+        Log.d("$TAG: no message signing factory for ${request.uri.host}");
+        return;
+      }
+      if (needsSigningTime(factory)) {
+        setSigningTimeMillis(context, await _serverAdjustedTimeMS());
+      }
 
       final params = messageSigning.buildParametersFor(request.uri, context);
       if (params == null) {
-        Log.d("$TAG: no message signing parameters for ${request.uri}");
+        Log.d("$TAG: no message signing parameters for ${request.uri.host}");
         return;
       }
 
-      final alg = params.algorithmIdentifier;
-      if (alg == null) {
-        // A params object with no algorithm is the same misconfiguration class
-        // as an unsupported one - approov-service-okhttp fails closed for both
-        // via its unsupported-algorithm switch default.
-        throw UnsupportedSignatureAlgorithmException(
-            'Signature parameters missing alg identifier');
+      // determine the algorithms to sign with, which is the algorithm of the parameters if they set one
+      // or otherwise the algorithms configured on the factory
+      final paramsAlg = params.algorithmIdentifier;
+      final algs = (paramsAlg != null) ? <String>[paramsAlg] : factory.getAlgs();
+      if (algs.isEmpty) {
+        Log.e("$TAG: Message signing: no usable algorithm, proceeding unsigned: "
+            "empty algorithm list");
+        return;
       }
-      if (!_isSupportedSignatureAlgorithm(alg)) {
-        throw UnsupportedSignatureAlgorithmException(
-            'Unsupported signature alg: $alg');
-      }
-
-      final signatureBase =
-          SignatureBaseBuilder(params, context).createSignatureBase();
-      final signature = await _signCanonicalMessage(signatureBase, alg);
-      if (signature.isEmpty) {
-        throw StateError('message signing returned empty signature');
+      for (final alg in algs) {
+        if (!_isSupportedSignatureAlgorithm(alg)) {
+          throw UnsupportedSignatureAlgorithmException(
+              'Unsupported signature alg: $alg');
+        }
       }
 
-      final signatureLabel = _signatureLabelForAlg(alg);
+      // generate a signature per algorithm over the same covered components, each with its own
+      // signature base since the base includes the algorithm
+      final signatures = <String, Uint8List>{};
+      final signatureInputs = <String, SignatureParameters>{};
+      final signatureBases = <String, String>{};
+      final missing = <String, String>{};
+      for (final alg in algs) {
+        final algParams = SignatureParameters.copy(params)..setAlg(alg);
+        final signatureBase =
+            SignatureBaseBuilder(algParams, context).createSignatureBase();
+        final signatureID = _signatureLabelForAlg(alg);
+        final signature = (alg == _installSignatureAlg)
+            ? await _installSignature(signatureBase, missing)
+            : await _accountSignature(signatureBase, missing);
+        if (signature == null) continue;
+        signatures[signatureID] = signature;
+        signatureInputs[signatureID] = algParams;
+        signatureBases[signatureID] = signatureBase;
+      }
+      if (signatures.isEmpty) {
+        final reasons = missing.entries
+            .map((entry) => ": ${entry.key} signature ${entry.value}")
+            .join();
+        final line =
+            "$TAG: Message signing: no signature produced, proceeding unsigned$reasons";
+        if (_unsignedLogged) {
+          Log.d(line);
+        } else {
+          _unsignedLogged = true;
+          Log.e(line);
+        }
+        return;
+      }
+      missing.forEach((signatureID, reason) {
+        final line =
+            "$TAG: Message signing: $signatureID signature $reason, signed without it";
+        final isInstall = (signatureID == 'install');
+        if (isInstall ? _installMissingLogged : _accountMissingLogged) {
+          Log.d(line);
+          return;
+        }
+        if (isInstall) {
+          _installMissingLogged = true;
+        } else {
+          _accountMissingLogged = true;
+        }
+        Log.w(line);
+      });
+
+      // each signature is a byte sequence member of the same Signature and Signature-Input dictionaries
       void stageReplacement(String name, String value) {
         final key = name.toLowerCase();
         stagedNames[key] = name;
@@ -2250,14 +2679,15 @@ class ApproovService {
         stagedHeaders[key] = <String>[value];
       }
 
-      stageReplacement('Signature', '$signatureLabel=:${signature}:');
-      stageReplacement('Signature-Input',
-          '$signatureLabel=${params.serializeComponentValue()}');
-
+      stageReplacement('Signature', serializeByteSequenceDictionary(signatures));
+      stageReplacement(
+          'Signature-Input', serializeSignatureInputDictionary(signatureInputs));
       if (params.debugMode) {
-        final digest = sha256.convert(utf8.encode(signatureBase)).bytes;
+        final digests = signatureBases.map((signatureID, signatureBase) =>
+            MapEntry(signatureID,
+                Uint8List.fromList(sha256.convert(utf8.encode(signatureBase)).bytes)));
         stageReplacement(
-            'Signature-Base-Digest', 'sha-256=:${base64Encode(digest)}:');
+            'Signature-Base-Digest', serializeByteSequenceDictionary(digests));
       }
 
       stagedHeaders.forEach((key, values) {
@@ -2270,18 +2700,15 @@ class ApproovService {
         }
       });
     } catch (err) {
-      // Typed classification (never string matching, which silently flips
-      // fail-closed to fail-open when a message is reworded): only the two
-      // deliberate fail-closed conditions from TESTING_REQUIREMENTS.md §5 -
-      // a required body digest that cannot be generated, and an unsupported
-      // or missing signing algorithm - abort the request, mirroring
-      // approov-service-okhttp. Everything else proceeds unsigned; the
-      // backend is the enforcement point.
+      // only a required body digest that cannot be generated and an unsupported signing algorithm
+      // fail the request, with the original as its error, while anything else proceeds unsigned as
+      // the backend is the enforcement point
       if (err is RequiredBodyDigestException ||
           err is UnsupportedSignatureAlgorithmException) {
-        throw ApproovException("Message signing failed: $err");
+        throw approovStandardDecision(
+            ApproovException("Message signing failed: $err", error: err));
       }
-      Log.e("$TAG: skipping message signing for ${request.uri}: $err");
+      Log.e("$TAG: Message signing: failed to add the signatures, proceeding unsigned: $err");
     }
   }
 
@@ -2299,19 +2726,6 @@ class ApproovService {
     return _signatureAlgorithmLabels.containsKey(algorithmIdentifier);
   }
 
-  static Future<String> _signCanonicalMessage(
-      String message, String algorithmIdentifier) async {
-    switch (algorithmIdentifier) {
-      case _installSignatureAlg:
-        return await _getInstallMessageSignature(message);
-      case _accountSignatureAlg:
-        return await getAccountMessageSignature(message);
-      default:
-        throw UnsupportedSignatureAlgorithmException(
-            'Unsupported signature alg: $algorithmIdentifier');
-    }
-  }
-
   static String _signatureLabelForAlg(String algorithmIdentifier) {
     final label = _signatureAlgorithmLabels[algorithmIdentifier];
     if (label == null) {
@@ -2321,174 +2735,258 @@ class ApproovService {
     return label;
   }
 
+  /// Gets the install message signature over a message as base64 of the raw r||s form.
+  ///
+  /// @param message is the message to sign
+  /// @return base64 of the raw install message signature
+  /// @throws StateError if the signature is not available
   static Future<String> _getInstallMessageSignature(String message) async {
-    if (!_installMessageSigningAvailable) {
-      throw StateError('install message signing not supported');
+    final missing = <String, String>{};
+    final signature = await _installSignature(message, missing);
+    if (signature == null) {
+      throw StateError('install message signature ${missing.values.join()}');
     }
+    return base64Encode(signature);
+  }
+
+  /// Produces the install message signature over a message as the raw 64 byte r||s value that
+  /// ecdsa-p256-sha256 requires.
+  ///
+  /// @param message is the signature base
+  /// @param missing receives the reason, by signature identifier, if the signature is not available
+  /// @return the signature bytes, or null if not available
+  static Future<Uint8List?> _installSignature(
+      String message, Map<String, String> missing) async {
+    const signatureID = 'install';
+    if (!_installMessageSigningAvailable) {
+      missing[signatureID] = "unavailable: not supported on this platform";
+      return null;
+    }
+
+    // get the DER signature from the SDK
+    String? encoded;
     try {
-      final result = await _fgChannel
-          .invokeMethod<String>('getInstallMessageSignature', <String, dynamic>{
-        "message": message,
-      });
-      if (result == null || result.isEmpty) {
-        throw StateError('install message signature empty');
-      }
-      final derSignature = base64Decode(result);
-      final rawSignature = _decodeDerEcdsaSignature(derSignature);
-      return base64Encode(rawSignature);
+      encoded = await _fgChannel.invokeMethod<String>(
+          'getInstallMessageSignature', <String, dynamic>{"message": message});
     } on MissingPluginException {
       _installMessageSigningAvailable = false;
-      Log.e("$TAG: getInstallMessageSignature not available on this platform");
-      throw StateError('install message signing not supported');
+      missing[signatureID] = "unavailable: not supported on this platform";
+      return null;
     } catch (err) {
-      Log.e("$TAG: getInstallMessageSignature error: $err");
-      throw StateError('install message signing failed: $err');
+      missing[signatureID] = "unavailable: $err";
+      return null;
+    }
+    if ((encoded == null) || encoded.isEmpty) {
+      missing[signatureID] = "unavailable";
+      return null;
+    }
+
+    // decode the signature from ASN.1 DER format
+    Uint8List der;
+    try {
+      der = base64Decode(encoded);
+    } catch (err) {
+      missing[signatureID] = "not base64: $err";
+      return null;
+    }
+    try {
+      return _decodeDerEcdsaSignature(der);
+    } catch (err) {
+      missing[signatureID] = "not ASN.1 DER ES256: $err";
+      return null;
     }
   }
 
+  /// Produces the account message signature over a message, which may not be available as the account
+  /// key is only delivered on a successful attestation.
+  ///
+  /// @param message is the signature base
+  /// @param missing receives the reason, by signature identifier, if the signature is not available
+  /// @return the signature bytes, or null if not available
+  static Future<Uint8List?> _accountSignature(
+      String message, Map<String, String> missing) async {
+    const signatureID = 'account';
+
+    // get the signature from the SDK, with the older method name for a platform layer without the newer
+    String? encoded;
+    final arguments = <String, dynamic>{"message": message};
+    try {
+      try {
+        encoded = await _fgChannel.invokeMethod<String>(
+            'getAccountMessageSignature', arguments);
+      } on MissingPluginException {
+        encoded = await _fgChannel.invokeMethod<String>(
+            'getMessageSignature', arguments);
+      }
+    } catch (err) {
+      missing[signatureID] = "unavailable: $err";
+      return null;
+    }
+    if ((encoded == null) || encoded.isEmpty) {
+      missing[signatureID] = "unavailable";
+      return null;
+    }
+    try {
+      return base64Decode(encoded);
+    } catch (err) {
+      missing[signatureID] = "not base64: $err";
+      return null;
+    }
+  }
+
+  /// Converts an ASN.1 DER encoded ECDSA P-256 signature, as the SDK returns the install message
+  /// signature, to the raw 64 byte r||s form that ecdsa-p256-sha256 requires. Only the canonical DER
+  /// encoding is accepted: the parsed r and s are encoded again and must give the same bytes.
+  ///
+  /// @param der is the DER encoded signature
+  /// @return the raw r||s signature
+  /// @throws StateError if der is not a canonical DER ECDSA P-256 signature
   static Uint8List _decodeDerEcdsaSignature(Uint8List der) {
-    int offset = 0;
-    if (der.isEmpty) {
-      throw StateError('Invalid DER signature: buffer is empty');
+    var offset = 0;
+
+    // reads a length, in the short form or the long form of up to 2 bytes
+    int readLength() {
+      if (offset >= der.length) {
+        throw StateError('Invalid DER signature: truncated length');
+      }
+      final first = der[offset++];
+      if (first < 0x80) return first;
+      final count = first & 0x7f;
+      if ((count == 0) || (count > 2) || (offset + count > der.length)) {
+        throw StateError('Invalid DER signature: unsupported length encoding');
+      }
+      var length = 0;
+      for (var i = 0; i < count; i++) {
+        length = (length << 8) | der[offset++];
+      }
+      return length;
     }
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at sequence');
+
+    // reads a positive integer of at most 33 bytes
+    Uint8List readInteger(String name) {
+      if ((offset >= der.length) || (der[offset] != 0x02)) {
+        throw StateError('Invalid DER signature: expected an integer for $name');
+      }
+      offset++;
+      final length = readLength();
+      if (length == 0) {
+        throw StateError('Invalid DER signature: $name is empty');
+      }
+      if (length > 33) {
+        throw StateError('Invalid DER signature: $name is longer than 33 bytes');
+      }
+      if (offset + length > der.length) {
+        throw StateError('Invalid DER signature: $name exceeds the signature');
+      }
+      final value = Uint8List.sublistView(der, offset, offset + length);
+      offset += length;
+      if ((value[0] & 0x80) != 0) {
+        throw StateError('Invalid DER signature: $name is negative');
+      }
+      return value;
     }
-    if (der[offset] != 0x30) {
+
+    // read the sequence of r and s, which must fill the signature exactly
+    if (der.isEmpty || (der[0] != 0x30)) {
       throw StateError('Invalid DER signature: missing sequence');
     }
-    offset++;
-
-    if (offset >= der.length) {
+    offset = 1;
+    final sequenceLength = readLength();
+    if (sequenceLength != (der.length - offset)) {
       throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer after sequence tag');
+          'Invalid DER signature: sequence length does not match the signature');
     }
-    int sequenceLength = _readDerLength(der, offset);
-    int seqLenBytes = _encodedLengthByteCount(der, offset);
-    if (offset + seqLenBytes > der.length) {
-      throw StateError(
-          'Invalid DER signature: sequence length encoding exceeds buffer');
-    }
-    offset += seqLenBytes;
-    if (sequenceLength != der.length - offset) {
-      throw StateError('Invalid DER signature: incorrect sequence length');
+    final r = readInteger('r');
+    final s = readInteger('s');
+    if (offset != der.length) {
+      throw StateError('Invalid DER signature: trailing bytes');
     }
 
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at r integer tag');
+    // only the canonical encoding of the raw signature is accepted
+    final raw = Uint8List(64);
+    _toFixedLength(r, raw, 0);
+    _toFixedLength(s, raw, 32);
+    if (!listEquals(_encodeDerEcdsaSignature(raw), der)) {
+      throw StateError('Invalid DER signature: not the canonical encoding');
     }
-    if (der[offset] != 0x02) {
-      throw StateError('Invalid DER signature: expected integer for r');
-    }
-    offset++;
-
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at r length');
-    }
-    int rLength = _readDerLength(der, offset);
-    int rLenBytes = _encodedLengthByteCount(der, offset);
-    if (offset + rLenBytes > der.length) {
-      throw StateError(
-          'Invalid DER signature: r length encoding exceeds buffer');
-    }
-    offset += rLenBytes;
-    if (offset + rLength > der.length) {
-      throw StateError('r length exceeds buffer');
-    }
-    final rBytes = Uint8List.sublistView(der, offset, offset + rLength);
-    offset += rLength;
-
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at s integer tag');
-    }
-    if (der[offset] != 0x02) {
-      throw StateError('Invalid DER signature: expected integer for s');
-    }
-    offset++;
-
-    if (offset >= der.length) {
-      throw StateError(
-          'Invalid DER signature: unexpected end of DER buffer at s length');
-    }
-    int sLength = _readDerLength(der, offset);
-    int sLenBytes = _encodedLengthByteCount(der, offset);
-    if (offset + sLenBytes > der.length) {
-      throw StateError(
-          'Invalid DER signature: s length encoding exceeds buffer');
-    }
-    offset += sLenBytes;
-    if (offset + sLength > der.length) {
-      throw StateError('s length exceeds buffer');
-    }
-    final sBytes = Uint8List.sublistView(der, offset, offset + sLength);
-
-    final rFixed = _toFixedLength(rBytes);
-    final sFixed = _toFixedLength(sBytes);
-    return Uint8List.fromList([...rFixed, ...sFixed]);
+    return raw;
   }
 
-  static int _readDerLength(Uint8List data, int offset) {
-    if (offset >= data.length) {
-      throw StateError('Truncated DER length: offset exceeds buffer');
+  /// Encodes a raw r||s ECDSA P-256 signature in canonical ASN.1 DER, with the minimal encoding of each
+  /// integer.
+  ///
+  /// @param raw is the raw 64 byte r||s signature
+  /// @return the DER encoded signature
+  static Uint8List _encodeDerEcdsaSignature(Uint8List raw) {
+    // encodes a 32 byte unsigned value as a minimal positive integer
+    List<int> encodeInteger(Uint8List value) {
+      var start = 0;
+      while ((start < (value.length - 1)) && (value[start] == 0)) {
+        start++;
+      }
+      final bytes = Uint8List.sublistView(value, start);
+      final padding = ((bytes[0] & 0x80) != 0) ? const [0x00] : const <int>[];
+      return [0x02, padding.length + bytes.length, ...padding, ...bytes];
     }
-    int lengthByte = data[offset];
-    if (lengthByte < 0x80) {
-      return lengthByte;
-    }
-    final numBytes = lengthByte & 0x7F;
-    if (numBytes == 0 || numBytes > 2) {
-      throw StateError('Unsupported DER length encoding');
-    }
-    if (offset + 1 + numBytes > data.length) {
-      throw StateError('Truncated DER length: not enough bytes for length');
-    }
-    int value = 0;
-    for (int i = 0; i < numBytes; i++) {
-      value = (value << 8) | data[offset + 1 + i];
-    }
-    return value;
+
+    final body = [
+      ...encodeInteger(Uint8List.sublistView(raw, 0, 32)),
+      ...encodeInteger(Uint8List.sublistView(raw, 32, 64)),
+    ];
+    return Uint8List.fromList([0x30, body.length, ...body]);
   }
 
-  static int _encodedLengthByteCount(Uint8List data, int offset) {
-    final lengthByte = data[offset];
-    if (lengthByte < 0x80) return 1;
-    return 1 + (lengthByte & 0x7F);
-  }
-
-  static Uint8List _toFixedLength(Uint8List value) {
+  /// Copies an unsigned integer into 32 bytes of the raw signature, right aligned.
+  ///
+  /// @param value is the integer bytes, which may have a leading zero
+  /// @param raw is the raw signature to copy into
+  /// @param start is the offset of the 32 bytes in the raw signature
+  /// @throws StateError if the integer value is longer than 32 bytes
+  static void _toFixedLength(Uint8List value, Uint8List raw, int start) {
     const targetLength = 32;
-    int offset = 0;
-    while (offset < value.length && value[offset] == 0x00) {
+    var offset = 0;
+    while ((offset < value.length) && (value[offset] == 0x00)) {
       offset++;
     }
     final stripped = Uint8List.sublistView(value, offset);
     if (stripped.length > targetLength) {
-      throw StateError('DER integer longer than $targetLength bytes');
+      throw StateError(
+          'Invalid DER signature: integer longer than $targetLength bytes');
     }
-    if (stripped.length == targetLength) return stripped;
-    final result = Uint8List(targetLength);
-    result.setRange(targetLength - stripped.length, targetLength, stripped);
-    return result;
+    raw.setRange(start + targetLength - stripped.length, start + targetLength,
+        stripped);
   }
 
-  /// Retrieves the certificates in the chain for the specified URL. These may be cached based on the host
-  /// used in the URL (since the certificates are host rather than URL specific). If the certificates are
-  /// not cached then they are obtained at the platform level and we cache them so subsequent requests don't
-  /// require another probe.
+  /// Gets the key of the certificate cache for a host and port, as the probe connects to that port.
   ///
-  /// @param url for where to retrieve the certificates with a GET request
+  /// @param host is the host
+  /// @param port is the port
+  /// @return the cache key
+  static String _certificateCacheKey(String host, int port) {
+    return "${_normalizeHost(host)}:$port";
+  }
+
+  /// Retrieves the certificates in the chain for the specified URL. These are cached based on the host and
+  /// port used in the URL (since the certificates are not URL specific). If the certificates are not cached
+  /// then they are obtained at the platform level by probing the origin of the URL, without its path or
+  /// query, and we cache them so subsequent requests don't require another probe.
+  ///
+  /// @param requestUrl is the URL of the request whose host certificates are required
   /// @return a list of certificates (each as a Uint8list) for the host specified in the URL or null if an error occurred
-  static Future<List<Uint8List>?> _fetchHostCertificates(Uri url) async {
-    List<Uint8List>? hostCertificates = _hostCertificates[url.host];
+  static Future<List<Uint8List>?> _fetchHostCertificates(Uri requestUrl) async {
+    final url = Uri(
+        scheme: requestUrl.scheme,
+        host: requestUrl.host,
+        port: requestUrl.port,
+        path: "/");
+    final cacheKey = _certificateCacheKey(url.host, url.port);
+    List<Uint8List>? hostCertificates = _hostCertificates[cacheKey];
     if (hostCertificates == null) {
       // certificates are not cached so we need to fetch them
       await _requireInitialized();
       String isolate = _isRootIsolate ? "root" : "background";
-      Log.d("$TAG: $isolate fetching host certificates for ${url}");
+      Log.d(
+          "$TAG: $isolate fetching host certificates for ${approovLoggableURL(url.toString())}");
       try {
         // setup a Completer for the transaction ID we are going to use
         Completer<dynamic> completer = new Completer<dynamic>();
@@ -2536,7 +3034,7 @@ class ApproovService {
             for (final cert in fetchedHostCertificates) {
               hostCertificates.add(cert as Uint8List);
             }
-            _hostCertificates[url.host] = hostCertificates;
+            _hostCertificates[cacheKey] = hostCertificates;
             Log.d(
                 "$TAG: $isolate fetchHostCertificates ${url.host} obtained ${hostCertificates.length} certificates");
           } else if (results.containsKey("Error")) {
@@ -2556,18 +3054,40 @@ class ApproovService {
           return null;
         }
       } catch (err) {
-        throw ApproovException('$err');
+        throw ApproovException('$err', error: err);
       }
     }
     return hostCertificates;
   }
 
-  /// Removes the certificates for the specified host from the cache. This causes them to be retrieved over the
-  /// network the next time _fetchHostCertificates() is called.
+  /// Removes the certificates for the specified host and port from the cache. This causes them to be
+  /// retrieved over the network the next time _fetchHostCertificates() is called.
   ///
   /// @param host is the host for which to remove the certificates (e.g. "www.example.com")
-  static Future<void> _removeCertificates(String host) async {
-    _hostCertificates[host] = null;
+  /// @param port is the port for which to remove the certificates
+  static void _removeCertificates(String host, int port) {
+    _hostCertificates.remove(_certificateCacheKey(host, port));
+  }
+
+  /// Waits for any initialization in progress before a request is processed and determines if Approov
+  /// protection applies. A request made before initialize is sent without Approov protection, while a
+  /// request made while initialize is in progress waits for it.
+  ///
+  /// @return true if Approov protection is active, false otherwise
+  /// @throws ApproovException if the initialization that was awaited failed
+  static Future<bool> _awaitProtectionForRequest() async {
+    final initialization = _futureInitialization;
+    if (initialization == null) {
+      if (!_requestBeforeInitializeLogged) {
+        _requestBeforeInitializeLogged = true;
+        Log.w("$TAG: request made before initialize, sent without Approov protection");
+      } else {
+        Log.d("$TAG: request made before initialize, sent without Approov protection");
+      }
+      return false;
+    }
+    await initialization;
+    return _isApproovActive;
   }
 
   /// Computes the SHA256 digest of the Subject Public Key Info (SPKI) of an ASN1.DER encoded certificate.
@@ -2656,6 +3176,7 @@ class ApproovService {
     _futureInitialization = null;
     _isInitialized = false;
     _initialConfig = null;
+    _lastARC = "";
     _isRootIsolate = false;
     _resetServiceStateAfterSuccessfulInitialization();
     _configEpoch = 0;
@@ -2667,18 +3188,28 @@ class _ApproovRequestPreparation {
   /// Creates a request-preparation payload for open/openUrl processing.
   ///
   /// @param uri is the URI to use when opening the request
+  /// @param appUri is the URI the app wrote, before any substitution
   /// @param shouldProcessApproov indicates if request mutation should execute
   /// @param shouldApplyPinning indicates if pinning setup should execute
   /// @param requestMutations tracks pre-request mutations already applied
+  /// @param mutator is the service mutator that governs the request
   _ApproovRequestPreparation({
     required this.uri,
+    required this.appUri,
     required this.shouldProcessApproov,
     required this.shouldApplyPinning,
     required this.requestMutations,
+    required this.mutator,
   });
 
   /// Effective URI after any pre-open substitutions.
   final Uri uri;
+
+  /// URI the app wrote, before any substitution.
+  final Uri appUri;
+
+  /// Service mutator that governs the request.
+  final ApproovServiceMutator mutator;
 
   /// True when interceptor mutation should execute on the request.
   final bool shouldProcessApproov;
@@ -2792,6 +3323,31 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // changes applied before and during request mutation.
   final ApproovRequestMutations _requestMutations;
 
+  // the service mutator that governs the request
+  final ApproovServiceMutator _mutator;
+
+  // the URL the app wrote, before any query substitution
+  final Uri _appUri;
+
+  // the client that opened the request, which also opens the request for any redirect
+  final ApproovHttpClient _client;
+
+  // the configuration epoch at which the delegate of this request was made for a host that was not an
+  // Approov API domain, so without pinning, or null if the delegate was not made for such a host
+  final int? _notApiDomainEpoch;
+
+  // true if a redirect response is to be followed, which the request does itself rather than its delegate
+  bool _followRedirects = true;
+
+  // the headers the app wrote, captured before Approov changed the request
+  Map<String, List<String>> _appHeaders = <String, List<String>>{};
+
+  // the redirects followed to reach this request
+  final List<RedirectInfo> _redirects = <RedirectInfo>[];
+
+  // the response of the request, after any redirects, once close has been called
+  Future<HttpClientResponse>? _closeFuture;
+
   // list of write operations (that update the body of the request) which have been delayed until there
   // is a possibility of updating the headers in the request with Approov
   List<_PendingWriteOp> _pendingWriteOps = <_PendingWriteOp>[];
@@ -2808,13 +3364,27 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // @param request is the HttpClientRequest to be delegated to
   // @param shouldProcessApproov indicates if this request should be mutated by Approov
   // @param requestMutations tracks all request mutations for callback reporting
+  // @param mutator is the service mutator that governs the request
+  // @param appUri is the URL the app wrote, before any query substitution
+  // @param client is the client that opened the request
   _ApproovHttpClientRequest(
     HttpClientRequest request, {
     required bool shouldProcessApproov,
     required ApproovRequestMutations requestMutations,
+    required ApproovServiceMutator mutator,
+    required Uri appUri,
+    required ApproovHttpClient client,
+    int? notApiDomainEpoch,
   })  : _shouldProcessApproov = shouldProcessApproov,
-        _requestMutations = requestMutations {
+        _notApiDomainEpoch = notApiDomainEpoch,
+        _requestMutations = requestMutations,
+        _mutator = mutator,
+        _appUri = appUri,
+        _client = client {
     _delegateRequest = request;
+
+    // the delegate never follows a redirect, as each redirect is protected afresh for its target
+    _delegateRequest.followRedirects = false;
   }
 
   // Updates the request if that is required. This may require the headers to be updated and therefore it cannot be
@@ -2822,14 +3392,35 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   // Thus pending write operations are held and issue after the header updates.
   Future _updateRequestIfRequired() async {
     if (!_requestUpdated) {
+      // keep the headers the app wrote, so that a redirect can be given them without the changes of Approov
+      final appHeaders = <String, List<String>>{};
+      _delegateRequest.headers.forEach((name, values) {
+        appHeaders[name] = List<String>.of(values);
+      });
+      _appHeaders = appHeaders;
+
       final Uint8List? pendingBodyBytes = _snapshotPendingBodyBytes();
-      // update the request while the headers can still be mutated
-      await ApproovService._updateRequest(
-        _delegateRequest,
-        pendingBodyBytes,
-        shouldProcessApproov: _shouldProcessApproov,
-        requestMutations: _requestMutations,
-      );
+      // update the request while the headers can still be mutated; a failure aborts the delegate request,
+      // so that it is never sent, and any error that is not an ApproovException is converted to one
+      try {
+        await ApproovService._updateRequest(
+          _delegateRequest,
+          pendingBodyBytes,
+          shouldProcessApproov: _shouldProcessApproov,
+          requestMutations: _requestMutations,
+          mutator: _mutator,
+          appUri: _appUri,
+          notApiDomainEpoch: _notApiDomainEpoch,
+        );
+      } catch (err, stackTrace) {
+        final ApproovException failure = (err is ApproovException)
+            ? err
+            : ApproovException("Approov request update failed: $err",
+                error: err);
+        if (failure != err) Log.e("${ApproovService.TAG}: ${failure.cause}");
+        _delegateRequest.abort(failure, stackTrace);
+        throw failure;
+      }
       _requestUpdated = true;
 
       // now perform any pending write operations
@@ -2911,8 +3502,10 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   @override
   List<Cookie> get cookies => _delegateRequest.cookies;
 
+  // the delegate request completes with the first response, so done gives the response after any redirects
   @override
-  Future<HttpClientResponse> get done => _delegateRequest.done;
+  Future<HttpClientResponse> get done =>
+      _delegateRequest.done.then((response) => _closeFuture ?? Future.value(response));
 
   @override
   set encoding(Encoding _encoding) => _delegateRequest.encoding = _encoding;
@@ -2920,10 +3513,14 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   Encoding get encoding => _delegateRequest.encoding;
 
   @override
-  set followRedirects(bool _followRedirects) =>
-      _delegateRequest.followRedirects = _followRedirects;
+  set followRedirects(bool followRedirects) {
+    // the delegate setter throws a StateError once the request has been sent
+    _delegateRequest.followRedirects = false;
+    _followRedirects = followRedirects;
+  }
+
   @override
-  bool get followRedirects => _delegateRequest.followRedirects;
+  bool get followRedirects => _followRedirects;
 
   @override
   HttpHeaders get headers => _delegateRequest.headers;
@@ -2981,9 +3578,138 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   }
 
   @override
-  Future<HttpClientResponse> close() async {
+  Future<HttpClientResponse> close() {
+    return _closeFuture ??= _closeAndFollowRedirects();
+  }
+
+  /// Sends the request and follows any redirect of the response, with the rules dart:io applies to its own
+  /// requests: a GET or HEAD follows 301, 302, 303, 307 and 308, a POST follows only 303 (as a GET), and
+  /// at most maxRedirects redirects are followed. The body of a redirect response is drained.
+  ///
+  /// @return the response after any redirects
+  /// @throws ApproovException if the request, or the request for a redirect, is to be aborted
+  /// @throws RedirectException if a redirect cannot be followed
+  Future<HttpClientResponse> _closeAndFollowRedirects() async {
     await _updateRequestIfRequired();
-    return _delegateRequest.close();
+    final response =
+        _ApproovHttpClientResponse(await _delegateRequest.close(), this);
+    if (!_followRedirects || !response.isRedirect) return response;
+
+    // drain the redirect response, and only follow it if the limit is not reached
+    await response.drain<void>();
+    if (_redirects.length >= maxRedirects) {
+      throw RedirectException("Redirect limit exceeded", _redirects);
+    }
+    return response.redirect();
+  }
+
+  /// Follows a redirect response with a new request through the same ApproovHttpClient, so that the target
+  /// gets its own token, pinning, secure strings and signature, with the service mutator of this request.
+  /// The new request has the headers the app wrote, with the placeholders of any secure strings, and the
+  /// query of the target is not substituted. As dart:io does, the method is GET after a 303 to a POST, a
+  /// relative location is resolved against the URL the app wrote, and the authorization, www-authenticate,
+  /// cookie and cookie2 headers are only sent to the same host or one of its subdomains.
+  ///
+  /// @param response is the redirect response
+  /// @param method is the method for the new request, or null to derive it from the response
+  /// @param url is the URL for the new request, or null to use the Location header of the response
+  /// @param followLoops is true to follow a location that has already been followed
+  /// @return the response of the new request
+  /// @throws RedirectException if the response has no Location header or the redirect is a loop
+  Future<HttpClientResponse> _redirect(HttpClientResponse response,
+      String? method, Uri? url, bool? followLoops) {
+    // the method changes to GET only for a 303 to a POST
+    final String redirectMethod = method ??
+        (((response.statusCode == HttpStatus.seeOther) && (this.method == "POST"))
+            ? "GET"
+            : this.method);
+
+    // the location is kept as the server wrote it for the redirect information
+    Uri? location = url;
+    if (location == null) {
+      final String? header = response.headers.value(HttpHeaders.locationHeader);
+      if (header == null) {
+        throw RedirectException(
+            "Server response has no Location header for redirect", _redirects);
+      }
+      location = Uri.parse(header);
+    }
+    final Uri redirectLocation = location;
+    if (followLoops != true) {
+      for (final redirect in _redirects) {
+        if (redirect.location == redirectLocation) {
+          return Future.error(
+              RedirectException("Redirect loop detected", _redirects));
+        }
+      }
+    }
+
+    // open the new request for the target and give it the headers it may carry
+    final Uri target = _appUri.resolveUri(redirectLocation);
+    Log.d("${ApproovHttpClient.TAG}: following redirect ${response.statusCode} from "
+        "${_appUri.host} to ${target.host}");
+    return _client
+        ._openRedirect(redirectMethod, target, _mutator)
+        .then((redirectRequest) {
+      redirectRequest
+        ..followRedirects = _followRedirects
+        ..maxRedirects = maxRedirects;
+      _redirectHeaders().forEach((name, values) {
+        if ((redirectRequest.headers[name] == null) &&
+            _shouldCopyHeaderOnRedirect(name, _appUri, target)) {
+          redirectRequest.headers.set(name, values, preserveHeaderCase: true);
+        }
+      });
+      redirectRequest.headers.chunkedTransferEncoding = false;
+      redirectRequest.contentLength = 0;
+      redirectRequest._redirects
+        ..addAll(_redirects)
+        ..add(_ApproovRedirectInfo(
+            response.statusCode, redirectMethod, redirectLocation));
+      return redirectRequest.close();
+    });
+  }
+
+  /// Gets the headers that a request for a redirect may carry: the headers the app wrote and, as dart:io
+  /// writes the cookies of a request into its cookie header, those cookies.
+  ///
+  /// @return the headers by name
+  Map<String, List<String>> _redirectHeaders() {
+    final headers = <String, List<String>>{};
+    _appHeaders.forEach((name, values) => headers[name] = List<String>.of(values));
+    if (cookies.isNotEmpty) {
+      final cookieHeader = cookies
+          .map((cookie) => "${cookie.name}=${cookie.value}")
+          .join("; ");
+      final String name = headers.keys.firstWhere(
+          (name) => name.toLowerCase() == HttpHeaders.cookieHeader,
+          orElse: () => HttpHeaders.cookieHeader);
+      headers.putIfAbsent(name, () => <String>[]).add(cookieHeader);
+    }
+    return headers;
+  }
+
+  /// Determines if a header is copied to the request for a redirect, as dart:io does: every header is
+  /// copied to the same host or one of its subdomains, and every header but the credentials to another.
+  ///
+  /// @param name is the name of the header
+  /// @param originalUrl is the URL of the request that was redirected
+  /// @param redirectUrl is the URL of the request for the redirect
+  /// @return true if the header is copied
+  static bool _shouldCopyHeaderOnRedirect(
+      String name, Uri originalUrl, Uri redirectUrl) {
+    final bool isSubdomain = redirectUrl.isScheme(originalUrl.scheme) &&
+        (redirectUrl.port == originalUrl.port) &&
+        ((redirectUrl.host == originalUrl.host) ||
+            redirectUrl.host.endsWith(".${originalUrl.host}"));
+    if (isSubdomain) return true;
+    const credentialHeaders = [
+      "authorization",
+      "www-authenticate",
+      "cookie",
+      "cookie2",
+    ];
+    return !credentialHeaders.contains(name.toLowerCase());
   }
 
   @override
@@ -3037,6 +3763,87 @@ class _ApproovHttpClientRequest implements HttpClientRequest {
   }
 }
 
+// _ApproovRedirectInfo describes a redirect followed by an ApproovHttpClient request.
+class _ApproovRedirectInfo implements RedirectInfo {
+  /// Creates the information for a redirect.
+  ///
+  /// @param statusCode is the status code of the redirect response
+  /// @param method is the method of the request for the redirect
+  /// @param location is the location of the redirect, as the server wrote it
+  const _ApproovRedirectInfo(this.statusCode, this.method, this.location);
+
+  @override
+  final int statusCode;
+
+  @override
+  final String method;
+
+  @override
+  final Uri location;
+}
+
+// _ApproovHttpClientResponse is the response of an ApproovHttpClient request. It delegates to the response of
+// the delegate request, but lists the redirects the request followed and follows a redirect itself.
+class _ApproovHttpClientResponse extends StreamView<List<int>>
+    implements HttpClientResponse {
+  // response to be delegated to
+  final HttpClientResponse _delegateResponse;
+
+  // the request the response is for
+  final _ApproovHttpClientRequest _request;
+
+  /// Creates a response that delegates to the response of a delegate request.
+  ///
+  /// @param response is the response to be delegated to
+  /// @param request is the request the response is for
+  _ApproovHttpClientResponse(HttpClientResponse response, this._request)
+      : _delegateResponse = response,
+        super(response);
+
+  @override
+  int get statusCode => _delegateResponse.statusCode;
+
+  @override
+  String get reasonPhrase => _delegateResponse.reasonPhrase;
+
+  @override
+  int get contentLength => _delegateResponse.contentLength;
+
+  @override
+  HttpClientResponseCompressionState get compressionState =>
+      _delegateResponse.compressionState;
+
+  @override
+  bool get persistentConnection => _delegateResponse.persistentConnection;
+
+  @override
+  bool get isRedirect => _delegateResponse.isRedirect;
+
+  @override
+  List<RedirectInfo> get redirects => _request._redirects;
+
+  @override
+  Future<HttpClientResponse> redirect(
+      [String? method, Uri? url, bool? followLoops]) {
+    return _request._redirect(this, method, url, followLoops);
+  }
+
+  @override
+  HttpHeaders get headers => _delegateResponse.headers;
+
+  @override
+  Future<Socket> detachSocket() => _delegateResponse.detachSocket();
+
+  @override
+  List<Cookie> get cookies => _delegateResponse.cookies;
+
+  @override
+  X509Certificate? get certificate => _delegateResponse.certificate;
+
+  @override
+  HttpConnectionInfo? get connectionInfo => _delegateResponse.connectionInfo;
+}
+
 /// ApproovHttpClient is a drop-in replacement for the Dart IO library's HttpClient. If Approov is configured to protect
 /// an API on a host, then an ApproovHttpClient will automatically set up pinning and add relevant headers for a request,
 /// and also provide secret substitution if required. Otherwise the behaviour of ApproovHttpClient is the same as for the
@@ -3065,6 +3872,9 @@ class ApproovHttpClient implements HttpClient {
   // attribute state since it is not relevant given it will never actually connect.
   HttpClient _noConnectionClient =
       HttpClient(context: SecurityContext(withTrustedRoots: false));
+
+  // the configuration epoch at which each delegate was made for a host that was not an Approov API domain
+  static final Expando<int> _notApiDomainEpochs = Expando<int>();
 
   // indicates whether the ApproovHttpClient has been closed by calling close()
   bool _isClosed = false;
@@ -3101,9 +3911,10 @@ class ApproovHttpClient implements HttpClient {
     // reset host certificates and delegate pinned HttpClient for the host to force
     // them to be recreated
     Log.d("$TAG: pinning failure callback for $host");
-    ApproovService._removeCertificates(host);
+    ApproovService._removeCertificates(host, port);
+    final normalizedHost = ApproovService._normalizeHost(host);
     _delegatePinnedHttpClients
-        .removeWhere((key, _) => key == host || key.startsWith('$host|'));
+        .removeWhere((key, _) => key.startsWith('$normalizedHost|'));
 
     // call any user defined function for its side effects only (as we are going to reject anyway)
     Function(X509Certificate cert, String host, int port)?
@@ -3116,8 +3927,10 @@ class ApproovHttpClient implements HttpClient {
     return false;
   }
 
-  /// Create an HTTP client with pinning enabled for the given host if so configured in Approov. The state for the new
-  /// HTTP client is copied from the current delegate.
+  /// Create an HTTP client with pinning enabled for the given host if so configured in Approov. The host
+  /// certificates are only probed, and the pins only checked, for an https URL whose host is an Approov API
+  /// domain. Any other request goes through an unpinned client. The state for the new HTTP client is
+  /// copied from the current delegate.
   ///
   /// @param url for which to set up pinning
   /// @param shouldApplyPinning is true to apply pinning setup, false to bypass
@@ -3126,49 +3939,35 @@ class ApproovHttpClient implements HttpClient {
     Uri url, {
     required bool shouldApplyPinning,
   }) async {
-    // enusre the SDK has been initialized at this point
-    await ApproovService._requireInitialized();
-
-    if (!shouldApplyPinning) {
+    // a request made before initialization, in bypass mode, that is not https, or for which the mutator
+    // skips pinning goes through an unpinned client
+    String isolate = ApproovService._isRootIsolate ? "root" : "background";
+    final bool isProtected = await ApproovService._awaitProtectionForRequest();
+    if (!isProtected || !shouldApplyPinning || (url.scheme != "https")) {
       final unpinnedHttpClient = HttpClient();
       _copyClientState(unpinnedHttpClient);
-      String isolate = ApproovService._isRootIsolate ? "root" : "background";
-      Log.d("$TAG: $isolate client ready for ${url.host}, pinning bypassed");
+      Log.d("$TAG: $isolate client ready for ${url.host}, pinning not applied");
       return unpinnedHttpClient;
     }
 
-    // prefetch the host certificates for the URL so this can be done in parallel with the token fetch
+    // check if the URL matches one of the exclusion regexs
     final stopWatch = Stopwatch();
     stopWatch.start();
-    final futureHostCerts = ApproovService._fetchHostCertificates(url);
-    final certStartTime = stopWatch.elapsedMilliseconds;
-
-    // check if the URL matches one of the exclusion regexs
-    bool isExcluded = false;
     String urlString = url.toString();
-    for (RegExp regExp in ApproovService._exclusionURLRegexs.values) {
-      if (regExp.hasMatch(urlString)) isExcluded = true;
-    }
+    final bool isExcluded = ApproovService._isExcludedUrl(urlString);
 
     // perform an Approov token fetching unless the URL is excluded
-    int tokenStartTime = 0;
-    int tokenFinishTime = 0;
     Map<dynamic, dynamic> allPins = {};
-    String isolate = ApproovService._isRootIsolate ? "root" : "background";
     if (isExcluded) {
       // get whatever pins we currently have without forcing a fetch of new ones
       allPins = await ApproovService.getPins("public-key-sha256");
     } else {
-      // start the process of fetching an Approov token to get the latest configuration
-      final futureApproovToken = ApproovService._fetchApproovToken(urlString);
-      tokenStartTime = stopWatch.elapsedMilliseconds - certStartTime;
-
-      // wait on the Approov token fetching to complete - but note we do not fail if a token fetch was not possible
-      ApproovTokenFetchResult fetchResult = await futureApproovToken;
-      tokenFinishTime =
-          stopWatch.elapsedMilliseconds - tokenStartTime - certStartTime;
+      // fetch an Approov token to get the latest configuration - but note we do not fail if a token fetch
+      // was not possible
+      ApproovTokenFetchResult fetchResult =
+          await ApproovService._fetchApproovToken(urlString);
       Log.d(
-          "$TAG: $isolate pinning setup fetch token for ${url.host}: ${fetchResult.tokenFetchStatus.name}, certStart ${certStartTime}ms, tokenStart ${tokenStartTime}ms, tokenFinish ${tokenFinishTime}ms");
+          "$TAG: $isolate pinning setup fetch token for ${url.host}: ${fetchResult.tokenFetchStatus.name}, ${stopWatch.elapsedMilliseconds}ms");
 
       // if the config has changed then fetch a new configuration which will cause the configuration epoch to change
       // across all isolates, which will cause pinned delegate clients to be cleared since the pins may have changed
@@ -3197,29 +3996,59 @@ class ApproovHttpClient implements HttpClient {
         // once a connection is made it might not be dropped until the app is executed so there is no possibility
         // to retry and get the pins without restarting the app. We just return the no connection client
         // in this case.
+        // A host that the pins show is not an Approov API domain is not blocked. Only an API domain, or
+        // any host while no pins are known at all, gets the no connection client.
         if (fetchResult.isForceApplyPins) {
-          Log.d(
-              "$TAG: $isolate force apply pins asserted so forcing no connection");
-          return null;
+          allPins = await ApproovService.getPins("public-key-sha256");
+          final normalizedHost = ApproovService._normalizeHost(url.host);
+          final apiDomains = allPins.keys
+              .whereType<String>()
+              .where((domain) => domain != "*")
+              .map(ApproovService._normalizeHost)
+              .toSet();
+          if (apiDomains.isEmpty || apiDomains.contains(normalizedHost)) {
+            Log.d(
+                "$TAG: $isolate force apply pins asserted so forcing no connection");
+            return null;
+          }
         }
       }
     }
 
-    // get any pins defined for the host domain
-    List pins = List.empty();
-    if (allPins[url.host] != null) {
-      // get the pins for the host
-      pins = (allPins[url.host] as List);
-
-      // if there are no pins for the host domain then we use any associated with the managed trust roots instead - note
-      // this means that this will only be applied to domains added in Approov
-      if (pins.isEmpty && (allPins["*"] != null)) pins = (allPins["*"] as List);
+    // get any pins defined for the host domain, looked up by the normalized host so that neither a pin key
+    // nor a request spelled with a different case or a trailing dot escapes the pins
+    final String host = ApproovService._normalizeHost(url.host);
+    List? hostPins;
+    for (final entry in allPins.entries) {
+      final domain = entry.key;
+      if ((domain is String) &&
+          (domain != "*") &&
+          (ApproovService._normalizeHost(domain) == host)) {
+        hostPins = (entry.value as List?) ?? const [];
+        break;
+      }
+    }
+    if (hostPins == null) {
+      // a host that is not an Approov API domain is neither probed nor pinned; the epoch of the pins is
+      // kept, so that a request on this client can find that a later configuration added the host
+      final unpinnedHttpClient = HttpClient();
+      _copyClientState(unpinnedHttpClient);
+      _notApiDomainEpochs[unpinnedHttpClient] = ApproovService._configEpoch;
+      Log.d("$TAG: $isolate client ready for ${url.host}, not an Approov API domain");
+      return unpinnedHttpClient;
     }
 
-    // get the fetched certificates and just force a no connection if they couldn't be obtained
-    List<Uint8List>? hostCerts = await futureHostCerts;
+    // if there are no pins for the host domain then we use any associated with the managed trust roots instead - note
+    // this means that this will only be applied to domains added in Approov
+    List pins = hostPins;
+    if (pins.isEmpty && (allPins["*"] != null)) pins = (allPins["*"] as List);
+
+    // get the certificates for the host and just force a no connection if they couldn't be obtained
+    final certStartTime = stopWatch.elapsedMilliseconds;
+    List<Uint8List>? hostCerts =
+        await ApproovService._fetchHostCertificates(url);
     if (hostCerts == null) {
-      Log.d("$TAG: $isolate cannot get certificates by probing $url");
+      Log.d("$TAG: $isolate cannot get certificates by probing ${url.host}");
       return null;
     }
 
@@ -3240,12 +4069,8 @@ class ApproovHttpClient implements HttpClient {
           await ApproovService._pinnedSecurityContext(
               url.host, approovPins, hostCerts);
       newHttpClient = HttpClient(context: securityContext);
-      final pinningFinishTime = stopWatch.elapsedMilliseconds -
-          tokenFinishTime -
-          tokenStartTime -
-          certStartTime;
       Log.d(
-          "$TAG: $isolate client ready for ${url.host}, pinningFinish ${pinningFinishTime}ms");
+          "$TAG: $isolate client ready for ${url.host}, pinningFinish ${stopWatch.elapsedMilliseconds - certStartTime}ms");
     }
 
     // copy state to the new delegate HttpClient
@@ -3255,13 +4080,14 @@ class ApproovHttpClient implements HttpClient {
     return newHttpClient;
   }
 
-  /// Creates the delegate cache key for a request host and pinning mode.
+  /// Creates the delegate cache key for a request host, scheme, port and pinning mode.
   ///
   /// @param url is the request URL used to derive host cache identity
   /// @param shouldApplyPinning indicates the requested pinning mode
   /// @return cache key used for delegate client lookup
   String _delegateCacheKey(Uri url, bool shouldApplyPinning) {
-    return "${url.host}|p:${shouldApplyPinning ? 1 : 0}";
+    final host = ApproovService._normalizeHost(url.host);
+    return "$host|${url.scheme}|${url.port}|p:${shouldApplyPinning ? 1 : 0}";
   }
 
   /// Copies `HttpClient` configuration state from this wrapper to a delegate.
@@ -3396,42 +4222,67 @@ class ApproovHttpClient implements HttpClient {
     return futureDelegateClient;
   }
 
+  /// Opens a request whose Approov processing has been prepared, through the delegate client for its URL.
+  ///
+  /// @param method is the HTTP request method
+  /// @param preparation is the prepared processing of the request
+  /// @return the request
+  Future<_ApproovHttpClientRequest> _openPrepared(
+      String method, _ApproovRequestPreparation preparation) async {
+    // the delegate is set up for the URL the app wrote, so that its token fetch never carries a secure
+    // string substituted into the query; only the query differs, so the delegate is the same
+    var delegateClient = await _getDelegateHttpClient(
+      preparation.appUri,
+      shouldApplyPinning: preparation.shouldApplyPinning,
+    );
+    if (delegateClient == null) delegateClient = _noConnectionClient;
+    return delegateClient.openUrl(method, preparation.uri).then((request) {
+      return _ApproovHttpClientRequest(
+        request,
+        shouldProcessApproov: preparation.shouldProcessApproov,
+        requestMutations: preparation.requestMutations,
+        mutator: preparation.mutator,
+        appUri: preparation.appUri,
+        client: this,
+        notApiDomainEpoch: _notApiDomainEpochs[delegateClient!],
+      );
+    });
+  }
+
+  /// Opens the request for a redirect, with the service mutator of the request that was redirected. The
+  /// query of the target is not substituted, as the server wrote that URL.
+  ///
+  /// @param method is the HTTP request method
+  /// @param url is the target of the redirect
+  /// @param mutator is the service mutator of the request that was redirected
+  /// @return the request
+  Future<_ApproovHttpClientRequest> _openRedirect(
+      String method, Uri url, ApproovServiceMutator mutator) async {
+    final preparation = await ApproovService._prepareRequestForApproov(
+        method, url,
+        mutator: mutator, substituteQueryParams: false);
+    return _openPrepared(method, preparation);
+  }
+
   @override
   Future<HttpClientRequest> open(
       String method, String host, int port, String path) async {
     Uri url = Uri(scheme: "https", host: host, port: port, path: path);
     final preparation =
         await ApproovService._prepareRequestForApproov(method, url);
-    var delegateClient = await _getDelegateHttpClient(
-      preparation.uri,
-      shouldApplyPinning: preparation.shouldApplyPinning,
-    );
-    if (delegateClient == null) delegateClient = _noConnectionClient;
-    return delegateClient.openUrl(method, preparation.uri).then((request) {
-      return _ApproovHttpClientRequest(
-        request,
-        shouldProcessApproov: preparation.shouldProcessApproov,
-        requestMutations: preparation.requestMutations,
-      );
-    });
+    return _openPrepared(method, preparation);
   }
 
   @override
   Future<HttpClientRequest> openUrl(String method, Uri url) async {
+    // dart:io WebSocket.connect gives port 0 for a wss or ws URL with no port, and dart:io HttpClient
+    // reads port 0 as the default port of the scheme, so do the same for the pins and the probe
+    if (url.hasPort && (url.port == 0) && (url.scheme == "https" || url.scheme == "http")) {
+      url = url.replace(port: (url.scheme == "https") ? 443 : 80);
+    }
     final preparation =
         await ApproovService._prepareRequestForApproov(method, url);
-    var delegateClient = await _getDelegateHttpClient(
-      preparation.uri,
-      shouldApplyPinning: preparation.shouldApplyPinning,
-    );
-    if (delegateClient == null) delegateClient = _noConnectionClient;
-    return delegateClient.openUrl(method, preparation.uri).then((request) {
-      return _ApproovHttpClientRequest(
-        request,
-        shouldProcessApproov: preparation.shouldProcessApproov,
-        requestMutations: preparation.requestMutations,
-      );
-    });
+    return _openPrepared(method, preparation);
   }
 
   @override

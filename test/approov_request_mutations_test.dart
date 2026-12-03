@@ -61,13 +61,11 @@ void main() {
         'TraceID': 'trace',
       },
       requestURL: 'https://api.example.com',
-      proceedOnNetworkFail: true,
     );
 
     final copied = parsed.copyWith(useApproovStatusIfNoToken: true);
     expect(parsed.tokenFetchStatus, ApproovTokenFetchStatus.SUCCESS);
     expect(parsed.requestURL, 'https://api.example.com');
-    expect(parsed.proceedOnNetworkFail, isTrue);
     expect(copied.useApproovStatusIfNoToken, isTrue);
   });
 }

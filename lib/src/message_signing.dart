@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import 'request_mutator.dart';
 import 'structured_fields.dart';
 
 /// Builds a component identifier item with optional Structured Fields parameters.
@@ -145,9 +147,12 @@ class SignatureParameters {
       _buildComponentIdentifier('@signature-params', null);
 
   /// Serializes the signature parameters into the canonical inner list representation.
-  String serializeComponentValue() {
+  String serializeComponentValue() => _toInnerList().serialize();
+
+  /// Gets the covered components and the parameters as an inner list.
+  SfInnerList _toInnerList() {
     final parameters = _parameters.isEmpty ? null : _parameters;
-    return SfInnerList(_componentIdentifiers, parameters).serialize();
+    return SfInnerList(_componentIdentifiers, parameters);
   }
 }
 
@@ -159,10 +164,12 @@ class SignatureParametersFactory {
   SignatureParameters? _baseParameters;
   String? _bodyDigestAlgorithm;
   bool _bodyDigestRequired = false;
+  bool _useInstallMessageSigning = false;
   bool _useAccountMessageSigning = true;
   bool _addCreated = false;
   int _expiresLifetimeSeconds = 0;
   bool _addApproovTokenHeader = false;
+  bool _addApproovTraceIDHeader = false;
   final List<String> _optionalHeaders = <String>[];
   bool _debugMode = false;
 
@@ -185,16 +192,41 @@ class SignatureParametersFactory {
     return this;
   }
 
-  /// Switches signing to the install (ECDSA) key path.
+  /// Switches signing to the install (ECDSA) key path only.
   SignatureParametersFactory setUseInstallMessageSigning() {
+    _useInstallMessageSigning = true;
     _useAccountMessageSigning = false;
     return this;
   }
 
-  /// Switches signing to the account (HMAC) key path.
+  /// Switches signing to the account (HMAC) key path only. This is the default of a newly constructed
+  /// factory.
   SignatureParametersFactory setUseAccountMessageSigning() {
+    _useInstallMessageSigning = false;
     _useAccountMessageSigning = true;
     return this;
+  }
+
+  /// Sets the factory to produce both the install and the account message signatures, as the members
+  /// `install` and `account` of the same `Signature` and `Signature-Input` headers over the same
+  /// covered components. A signature that cannot be produced is left out and the request proceeds
+  /// with the other one.
+  ///
+  /// @return this factory
+  SignatureParametersFactory setUseInstallAndAccountMessageSigning() {
+    _useInstallMessageSigning = true;
+    _useAccountMessageSigning = true;
+    return this;
+  }
+
+  /// Gets the signature algorithms configured on this factory, in the order the signatures are added.
+  ///
+  /// @return the algorithm identifiers
+  List<String> getAlgs() {
+    return <String>[
+      if (_useInstallMessageSigning) 'ecdsa-p256-sha256',
+      if (_useAccountMessageSigning) 'hmac-sha256',
+    ];
   }
 
   /// Enables or disables emitting the `created` parameter.
@@ -212,6 +244,15 @@ class SignatureParametersFactory {
   /// Controls whether the Approov token header is added to the component list.
   SignatureParametersFactory setAddApproovTokenHeader(bool add) {
     _addApproovTokenHeader = add;
+    return this;
+  }
+
+  /// Sets whether the Approov TraceID header is added to the component list when the request has it.
+  ///
+  /// @param add is true to sign the Approov TraceID header
+  /// @return this factory
+  SignatureParametersFactory setAddApproovTraceIDHeader(bool add) {
+    _addApproovTraceIDHeader = add;
     return this;
   }
 
@@ -238,10 +279,17 @@ class SignatureParametersFactory {
         ? SignatureParameters.copy(_baseParameters!)
         : SignatureParameters();
     params.debugMode = _debugMode;
-    params.setAlg(
-        _useAccountMessageSigning ? 'hmac-sha256' : 'ecdsa-p256-sha256');
 
-    final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+    // a single signature sets its algorithm here, unless the base parameters already name one, while
+    // more than one leaves it unset so that a signature is produced for each configured algorithm
+    final algs = getAlgs();
+    if ((algs.length == 1) && (params.algorithmIdentifier == null))
+      params.setAlg(algs.single);
+
+    // the signing time is the server adjusted time set by the service layer, or the device clock
+    final now = (context._signingTimeMillis ??
+            DateTime.now().millisecondsSinceEpoch) ~/
+        1000;
     if (_addCreated) params.setCreated(now);
     if (_expiresLifetimeSeconds > 0)
       params.setExpires(now + _expiresLifetimeSeconds);
@@ -250,6 +298,13 @@ class SignatureParametersFactory {
       final tokenHeader = context.tokenHeaderName;
       if (tokenHeader != null && context.hasField(tokenHeader)) {
         params.addComponentIdentifier(tokenHeader);
+      }
+    }
+
+    if (_addApproovTraceIDHeader) {
+      final traceIDHeader = context._traceIDHeaderName;
+      if ((traceIDHeader != null) && context.hasField(traceIDHeader)) {
+        params.addComponentIdentifier(traceIDHeader);
       }
     }
 
@@ -376,6 +431,13 @@ class ApproovSigningContext {
   final void Function(String name, String value)? onSetHeader;
   final void Function(String name, String value)? onAddHeader;
 
+  // the time for the created and expires parameters in milliseconds since the epoch, or null for the
+  // device clock
+  int? _signingTimeMillis;
+
+  // the header carrying the Approov TraceID on the request, or null if there is none
+  String? _traceIDHeaderName;
+
   /// Returns true when a header with the provided name is present.
   bool hasField(String name) => _headers.containsKey(name.toLowerCase());
 
@@ -403,13 +465,15 @@ class ApproovSigningContext {
         case '@scheme':
           return uri.scheme;
         case '@target-uri':
-          return uri.toString();
+          // the fragment is never sent, while Uri already leaves out an explicit default port
+          return uri.removeFragment().toString();
         case '@request-target':
           return _requestTarget();
         case '@path':
           return uri.path.isEmpty ? '/' : uri.path;
         case '@query':
-          return uri.hasQuery ? uri.query : '';
+          // the query includes its leading question mark, which is all there is for no query
+          return uri.hasQuery ? '?${uri.query}' : '?';
         case '@query-param':
           final paramValue = component.parameters.asMap()['name'];
           if (paramValue == null) {
@@ -450,14 +514,16 @@ class ApproovSigningContext {
     return headerValue;
   }
 
-  /// Returns the authority component normalized per HTTP request rules.
+  /// Returns the authority component normalized per HTTP request rules, with an IPv6 address in
+  /// brackets and the port only if it is not the default port of the scheme.
   String _authority() {
-    if ((uri.scheme == 'http' && uri.port == 80) ||
-        (uri.scheme == 'https' && uri.port == 443) ||
+    final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+    if (((uri.scheme == 'http') && (uri.port == 80)) ||
+        ((uri.scheme == 'https') && (uri.port == 443)) ||
         (uri.port == 0)) {
-      return uri.host;
+      return host;
     }
-    return '${uri.host}:${uri.port}';
+    return '$host:${uri.port}';
   }
 
   /// Builds the request-target pseudo-component used by HTTP signatures.
@@ -489,6 +555,63 @@ class ApproovSigningContext {
   Map<String, List<String>> snapshotHeaders() => LinkedHashMap.of(_headers);
 }
 
+/// Sets the time that the created and expires signature parameters are taken from. This is
+/// internal to the package.
+///
+/// @param context is the signing context of the request
+/// @param timeMillis is the time in milliseconds since the epoch
+void setSigningTimeMillis(ApproovSigningContext context, int timeMillis) {
+  context._signingTimeMillis = timeMillis;
+}
+
+/// Sets the header that carries the Approov TraceID on the request. This is internal to the package.
+///
+/// @param context is the signing context of the request
+/// @param header is the TraceID header, or null if the request has none
+void setTraceIDHeaderName(ApproovSigningContext context, String? header) {
+  context._traceIDHeaderName = header;
+}
+
+/// Serializes the Signature header, or the Signature-Base-Digest header, as a dictionary with a byte
+/// sequence member for each signature. This is internal to the package.
+///
+/// @param values is the bytes of each member, by signature identifier
+/// @return the header value
+String serializeByteSequenceDictionary(Map<String, Uint8List> values) {
+  return SfDictionary(values.map((id, bytes) => MapEntry(
+      id, SfDictionaryMember.item(SfItem.byteSequence(bytes))))).serialize();
+}
+
+/// Serializes the Signature-Input header as a dictionary with the covered components and parameters of
+/// each signature. This is internal to the package.
+///
+/// @param values is the signature parameters of each member, by signature identifier
+/// @return the header value
+String serializeSignatureInputDictionary(
+    Map<String, SignatureParameters> values) {
+  return SfDictionary(values.map((id, params) => MapEntry(
+      id, SfDictionaryMember.innerList(params._toInnerList())))).serialize();
+}
+
+/// Determines if a factory adds a created or expires parameter, so that the signing time is needed.
+/// This is internal to the package.
+///
+/// @param factory is the factory to check
+/// @return true if the factory needs the signing time
+bool needsSigningTime(SignatureParametersFactory factory) {
+  return factory._addCreated || (factory._expiresLifetimeSeconds > 0);
+}
+
+/// Gets the factory used for a host. This is internal to the package.
+///
+/// @param signing is the message signing configuration
+/// @param host is the host of the request
+/// @return the factory for the host, or the default factory, or null if neither is set
+SignatureParametersFactory? factoryForHost(
+    ApproovMessageSigning signing, String host) {
+  return signing._factoryForHost(host);
+}
+
 /// Coordinates signature parameter factories across different hosts.
 class ApproovMessageSigning {
   SignatureParametersFactory? _defaultFactory;
@@ -500,16 +623,16 @@ class ApproovMessageSigning {
     return this;
   }
 
-  /// Registers a signature parameters factory for a specific host.
+  /// Registers a signature parameters factory for a specific host, matched without regard to case.
   ApproovMessageSigning putHostFactory(
       String host, SignatureParametersFactory factory) {
-    _hostFactories[host] = factory;
+    _hostFactories[host.toLowerCase()] = factory;
     return this;
   }
 
   /// Looks up the factory to use for the provided host.
   SignatureParametersFactory? _factoryForHost(String host) {
-    return _hostFactories[host] ?? _defaultFactory;
+    return _hostFactories[host.toLowerCase()] ?? _defaultFactory;
   }
 
   /// Builds signature parameters for the supplied URI if a factory is configured.
@@ -518,5 +641,176 @@ class ApproovMessageSigning {
     final factory = _factoryForHost(uri.host);
     if (factory == null) return null;
     return factory.build(context);
+  }
+}
+
+/// Signs a request with the given message signing configuration. This is internal to the package.
+typedef MessageSigningStep = Future<void> Function(ApproovMessageSigning signing);
+
+// the signing step of each request being processed, keyed by its mutations, which the processed request
+// hook of a signer takes
+final Expando<MessageSigningStep> _signingSteps =
+    Expando<MessageSigningStep>('signing steps');
+
+/// Sets the signing step of a request, for the processed request hook of a signer to take. This is
+/// internal to the package.
+///
+/// @param changes is the mutations of the request
+/// @param step is the signing step of the request
+void setSigningStep(ApproovRequestMutations changes, MessageSigningStep step) {
+  _signingSteps[changes] = step;
+}
+
+/// Takes the signing step of a request, so that it is run only once. This is internal to the package.
+///
+/// @param changes is the mutations of the request
+/// @return the signing step, or null if the request has none or it has already been taken
+MessageSigningStep? takeSigningStep(ApproovRequestMutations changes) {
+  final step = _signingSteps[changes];
+  _signingSteps[changes] = null;
+  return step;
+}
+
+/// ApproovDefaultMessageSigning is a service mutator that adds HTTP message signatures (RFC 9421) to the
+/// requests Approov protects. Install it with ApproovService.setServiceMutator after setting a default
+/// factory, and optionally factories for individual hosts:
+/// <pre>
+/// ApproovService.setServiceMutator(ApproovDefaultMessageSigning()
+///     .setDefaultFactory(SignatureParametersFactory.generateDefaultFactory()));
+/// </pre>
+/// Every request that gets an Approov token is signed after all the other changes Approov makes, and
+/// after the processed request hook of the decisions mutator, so that the signature covers what is
+/// sent. Every decision hook calls the hook of the decisions mutator.
+/// <p>
+/// A signature that cannot be produced is left out and the request proceeds with the other one, or
+/// unsigned, since your backend API is the enforcement point. The only failures that abort a request are
+/// configuration errors: a required body digest that cannot be generated, or an unsupported signature
+/// algorithm.
+class ApproovDefaultMessageSigning extends ApproovServiceMutator {
+  /// Constructs a message signing service mutator with no factory, so that nothing is signed until a
+  /// default factory or a host factory is set.
+  ///
+  /// @param decisions is the mutator whose decisions are made, or null for ApproovServiceMutator.DEFAULT
+  ApproovDefaultMessageSigning([ApproovServiceMutator? decisions])
+      : _decisions = decisions;
+
+  /// Gets a new message signing service mutator that adds both the install and the account signature
+  /// to every request that gets an Approov token. Its default factory is
+  /// SignatureParametersFactory.generateDefaultFactory() with both signatures. A signature that cannot
+  /// be produced is left out and the request goes ahead with the other one, or unsigned.
+  ///
+  /// @param decisions is the mutator whose decisions are made, or null for ApproovServiceMutator.DEFAULT
+  /// @return a new signer with the default factory set to sign with both signatures
+  static ApproovDefaultMessageSigning combined(
+      [ApproovServiceMutator? decisions]) {
+    return ApproovDefaultMessageSigning(decisions).setDefaultFactory(
+        SignatureParametersFactory.generateDefaultFactory()
+            .setUseInstallAndAccountMessageSigning());
+  }
+
+  // the mutator whose decisions the signer makes, or null for the default decisions
+  final ApproovServiceMutator? _decisions;
+
+  // the default factory and the factories for individual hosts
+  final ApproovMessageSigning _signing = ApproovMessageSigning();
+
+  // gets the mutator whose decisions the signer makes
+  ApproovServiceMutator get _decide =>
+      _decisions ?? ApproovServiceMutator.DEFAULT;
+
+  /// Sets the factory used for every host without a factory of its own.
+  ///
+  /// @param factory is the factory to be used, or null to sign nothing for such hosts
+  /// @return this signer
+  ApproovDefaultMessageSigning setDefaultFactory(
+      SignatureParametersFactory? factory) {
+    _signing._defaultFactory = factory;
+    return this;
+  }
+
+  /// Sets the factory used for requests to one host instead of the default factory.
+  ///
+  /// @param host is the host name, matched without regard to case
+  /// @param factory is the factory for the host, or null to use the default factory again
+  /// @return this signer
+  ApproovDefaultMessageSigning putHostFactory(
+      String host, SignatureParametersFactory? factory) {
+    if (factory == null) {
+      _signing._hostFactories.remove(host.toLowerCase());
+    } else {
+      _signing.putHostFactory(host, factory);
+    }
+    return this;
+  }
+
+  @override
+  FutureOr<void> handlePrecheckResult(ApproovTokenFetchResult approovResults) {
+    return _decide.handlePrecheckResult(approovResults);
+  }
+
+  @override
+  FutureOr<void> handleFetchTokenResult(
+      ApproovTokenFetchResult approovResults) {
+    return _decide.handleFetchTokenResult(approovResults);
+  }
+
+  @override
+  FutureOr<void> handleFetchSecureStringResult(
+      ApproovTokenFetchResult approovResults, String operation, String key) {
+    return _decide.handleFetchSecureStringResult(approovResults, operation, key);
+  }
+
+  @override
+  FutureOr<void> handleFetchCustomJWTResult(
+      ApproovTokenFetchResult approovResults) {
+    return _decide.handleFetchCustomJWTResult(approovResults);
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorShouldProcessRequest(
+      ApproovRequestSnapshot request) {
+    return _decide.handleInterceptorShouldProcessRequest(request);
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorFetchTokenResult(
+      ApproovTokenFetchResult approovResults, String url) {
+    return _decide.handleInterceptorFetchTokenResult(approovResults, url);
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorHeaderSubstitutionResult(
+      ApproovTokenFetchResult approovResults, String header) {
+    return _decide.handleInterceptorHeaderSubstitutionResult(
+        approovResults, header);
+  }
+
+  @override
+  FutureOr<bool> handleInterceptorQueryParamSubstitutionResult(
+      ApproovTokenFetchResult approovResults, String queryKey) {
+    return _decide.handleInterceptorQueryParamSubstitutionResult(
+        approovResults, queryKey);
+  }
+
+  @override
+  FutureOr<bool> handlePinningShouldProcessRequest(
+      ApproovRequestSnapshot request) {
+    return _decide.handlePinningShouldProcessRequest(request);
+  }
+
+  /// Signs the request with the signatures configured for its host, after calling the processed request
+  /// hook of the decisions mutator so that the signature covers any change it makes.
+  ///
+  /// @param request is the request to sign
+  /// @param changes is the mutations applied to the request by Approov
+  /// @throws ApproovException if a required body digest cannot be generated or an algorithm is unsupported
+  @override
+  Future<void> handleInterceptorProcessedRequest(
+      dynamic request, ApproovRequestMutations changes) async {
+    await _decide.handleInterceptorProcessedRequest(request, changes);
+
+    // the signing step is only present for a request that gets an Approov token
+    final step = takeSigningStep(changes);
+    if (step != null) await step(_signing);
   }
 }

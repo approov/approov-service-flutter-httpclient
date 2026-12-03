@@ -25,6 +25,7 @@ import android.util.Log;
 import com.criticalblue.approovsdk.Approov;
 
 import java.net.URL;
+import java.net.URLConnection;
 import java.security.cert.Certificate;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -94,8 +95,11 @@ public class ApproovHttpClientPlugin implements FlutterPlugin, MethodCallHandler
     @Override
     public void run() {
       try {
-        // create the connection
-        HttpsURLConnection connection = (HttpsURLConnection) url.openConnection();
+        // create the connection, which must be HTTPS as only an HTTPS connection presents server certificates
+        URLConnection urlConnection = url.openConnection();
+        if (!(urlConnection instanceof HttpsURLConnection))
+          throw new IllegalArgumentException("Certificate fetch requires an HTTPS URL");
+        HttpsURLConnection connection = (HttpsURLConnection) urlConnection;
         connection.setConnectTimeout(FETCH_CERTIFICATES_TIMEOUT_MS);
         connection.connect();
 
@@ -308,10 +312,7 @@ public class ApproovHttpClientPlugin implements FlutterPlugin, MethodCallHandler
         if ((initialConfig != null) && !initialConfig.isEmpty()) {
           boolean sdkInitialized = Approov.initialize(appContext, initialConfig, call.argument("updateConfig"), commentString);
           if (!sdkInitialized) {
-            // a matching-parameter re-initialization: the SDK reports it was
-            // already initialized, which is treated as success
-            // (TESTING_REQUIREMENTS.md section 1, "Same Config
-            // Re-initialization"; matches approov-service-okhttp)
+            // the SDK is already initialized with the same parameters, which is treated as success
             Log.d("ApproovService", "Approov SDK already initialized");
           }
         }
@@ -340,6 +341,12 @@ public class ApproovHttpClientPlugin implements FlutterPlugin, MethodCallHandler
       } catch(Exception e) {
         result.error("Approov.getDeviceID", e.getLocalizedMessage(), null);
       }
+    } else if (call.method.equals("getServerAdjustedCurrentTimeMS")) {
+      try {
+        result.success(Approov.getServerAdjustedCurrentTimeMS());
+      } catch(Exception e) {
+        result.error("Approov.getServerAdjustedCurrentTimeMS", e.getLocalizedMessage(), null);
+      }
     } else if (call.method.equals("getPins")) {
       try {
         result.success(Approov.getPins((String) call.argument("pinType")));
@@ -352,6 +359,13 @@ public class ApproovHttpClientPlugin implements FlutterPlugin, MethodCallHandler
         result.success(null);
       } catch(Exception e) {
         result.error("Approov.setDataHashInToken", e.getLocalizedMessage(), null);
+      }
+    } else if (call.method.equals("setInstallAttrsInToken")) {
+      try {
+        Approov.setInstallAttrsInToken((String) call.argument("attrs"));
+        result.success(null);
+      } catch(Exception e) {
+        result.error("Approov.setInstallAttrsInToken", e.getLocalizedMessage(), null);
       }
     } else if (call.method.equals("setDevKey")) {
       try {

@@ -39,7 +39,7 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('real-config', 'reinit-a');
+    await ApproovService.initialize('real-config', 'test-a');
     // No throw expected here - this is the bug being fixed.
     await ApproovService.initialize('');
 
@@ -58,14 +58,14 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('', 'reinit-b');
+    await ApproovService.initialize('', 'test-b');
     // No throw expected here either - this is the other half of the bug.
     await ApproovService.initialize('real-config-2');
 
     expect(
       bgCalls.where((c) => c.method == 'initialize').map((c) => c.arguments),
       [
-        {'initialConfig': '', 'updateConfig': 'auto', 'comment': 'reinit-b'},
+        {'initialConfig': '', 'updateConfig': 'auto', 'comment': 'test-b'},
         {
           'initialConfig': 'real-config-2',
           'updateConfig': 'auto',
@@ -147,9 +147,9 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('real-config', 'reinit-protected');
+    await ApproovService.initialize('real-config', 'test-protected');
     await expectLater(
-      ApproovService.initialize('different-config', 'reinit-different'),
+      ApproovService.initialize('different-config', 'test-different'),
       throwsA(isA<ApproovException>()
           .having((e) => e.cause ?? '', 'cause', contains('different config'))),
     );
@@ -164,8 +164,7 @@ void main() {
   test(
       'requests issued while a different-config re-initialization is rejected '
       'still succeed under the original config', () async {
-    // TESTING_REQUIREMENTS.md section 1 "Different Config Failure State": if the
-    // layer was protecting traffic with the original config it continues to do
+    // If the layer was protecting traffic with the original config it continues to do
     // so. A re-initialization attempt that is in flight - and about to be
     // rejected - must not become the future that _requireInitialized() awaits,
     // otherwise every concurrent request fails with that attempt's error even
@@ -187,10 +186,10 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('real-config', 'reinit-protected');
+    await ApproovService.initialize('real-config', 'test-protected');
 
     final reinitialization =
-        ApproovService.initialize('different-config', 'reinit-different');
+        ApproovService.initialize('different-config', 'test-different');
     // the attempt has reached native and has not returned yet, so anything
     // started from here really is in flight across the rejected attempt
     await nativeReached.future;
@@ -218,7 +217,7 @@ void main() {
   test(
       'requests issued during a bypass to protected upgrade wait for it '
       'instead of going out unprotected', () async {
-    // TESTING_REQUIREMENTS.md section 1 "Empty Then Valid Configuration". Bypass
+    // Empty then valid configuration. Bypass
     // mode is "initialized but NOT protected", so _isInitialized is true there.
     // If the publish decision keys off _isInitialized alone, the upgrade attempt
     // is left unpublished, _requireInitialized() resolves instantly against the
@@ -237,7 +236,7 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('', 'reinit-bypass-first');
+    await ApproovService.initialize('', 'test-bypass-first');
     // sanity: bypass really is "initialized but not protected"
     final bypassPreparation =
         await ApproovService.prepareRequestForApproovForTesting(
@@ -265,8 +264,7 @@ void main() {
 
   test('a rejected re-initialization does not reset runtime configuration',
       () async {
-    // TESTING_REQUIREMENTS.md section 1 "Service-Layer State Only Updated On
-    // Success": no internal state change may survive a failed attempt. The
+    // No internal state change may survive a failed attempt. The
     // state reset must not run before the commit, or a failure landing between
     // the two would wipe the runtime configuration while _initialConfig still
     // named the previous config.
@@ -279,15 +277,15 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('real-config', 'reinit-protected');
-    ApproovService.setApproovHeader('X-Custom-Token', 'Bearer ');
+    await ApproovService.initialize('real-config', 'test-protected');
+    ApproovService.setTokenHeader('X-Custom-Token', 'Bearer ');
     ApproovService.setBindingHeader('Authorization');
     ApproovService.addSubstitutionHeader('X-Api-Key', '');
     ApproovService.setUseApproovStatusIfNoToken(true);
     addTearDown(() => ApproovService.setUseApproovStatusIfNoToken(false));
 
     await expectLater(
-      ApproovService.initialize('different-config', 'reinit-different'),
+      ApproovService.initialize('different-config', 'test-different'),
       throwsA(isA<ApproovException>()),
     );
 
@@ -305,7 +303,7 @@ void main() {
     bgHandler = (call) async => null;
 
     await ApproovService.initialize('real-config', null);
-    ApproovService.setApproovHeader('X-Custom-Token', 'Bearer ');
+    ApproovService.setTokenHeader('X-Custom-Token', 'Bearer ');
     ApproovService.setBindingHeader('Authorization');
 
     await ApproovService.initialize('real-config', null);
@@ -326,9 +324,9 @@ void main() {
       return null;
     };
 
-    await ApproovService.initialize('', 'reinit-empty-first');
+    await ApproovService.initialize('', 'test-empty-first');
     await expectLater(
-      ApproovService.initialize('bad-real-config', 'reinit-upgrade'),
+      ApproovService.initialize('bad-real-config', 'test-upgrade'),
       throwsA(isA<ApproovException>()
           .having((e) => e.cause ?? '', 'cause', contains('bad real config'))),
     );
@@ -350,8 +348,7 @@ void main() {
     // config by the root isolate. Native ignores the empty config and stays
     // protected; the Dart layer must NOT commit bypass mode for this isolate,
     // otherwise its requests silently skip pinning and tokens while
-    // isApproovEnabled() reports true (TESTING_REQUIREMENTS.md section 1,
-    // "Empty Configuration after Valid Configuration").
+    // isApproovEnabled() reports true.
     fgHandler = (call) async {
       if (call.method == 'isApproovEnabled') return true;
       return null;
@@ -442,21 +439,20 @@ void main() {
       () async {
     final mutator = _AlwaysAllowMutator();
     ApproovService.setServiceMutator(mutator);
-    ApproovService.setApproovHeader('Custom-Approov', 'Bearer ');
-    ApproovService.setApproovTraceIDHeader(null);
+    ApproovService.setTokenHeader('Custom-Approov', 'Bearer ');
+    ApproovService.setTraceIDHeader(null);
     ApproovService.setUseApproovStatusIfNoToken(true);
-    ApproovService.setProceedOnNetworkFail(true);
     ApproovService.setBindingHeader('Authorization');
     ApproovService.addSubstitutionHeader('X-Secret', null);
     ApproovService.addSubstitutionQueryParam('apiKey');
     ApproovService.addExclusionURLRegex('.*excluded.*');
     ApproovService.enableMessageSigning();
 
-    await ApproovService.initialize('real-config-reset', 'reinit-reset');
+    await ApproovService.initialize('real-config-reset', 'test-reset');
 
     expect(ApproovService.getServiceMutator(),
         same(ApproovServiceMutator.DEFAULT));
-    expect(ApproovService.getApproovTraceIDHeader(), 'Approov-TraceID');
+    expect(ApproovService.getTraceIDHeader(), 'Approov-TraceID');
     expect(ApproovService.getUseApproovStatusIfNoToken(), false);
     expect(ApproovService.messageSigningForTesting(), isNull);
 
@@ -467,7 +463,6 @@ void main() {
       'approovTokenHeader': 'Approov-Token',
       'approovTraceIDHeader': 'Approov-TraceID',
       'approovTokenPrefix': '',
-      'proceedOnNetworkFail': false,
       'useApproovStatusIfNoToken': false,
       'bindingHeader': null,
       'substitutionHeaders': <String, String>{},
@@ -491,7 +486,6 @@ void main() {
         loggableToken: '',
         traceID: 'trace',
         requestURL: 'https://example.com',
-        proceedOnNetworkFail: false,
         useApproovStatusIfNoToken: false,
       ),
       ApproovRequestMutations(),
@@ -539,7 +533,7 @@ void main() {
       }
     };
 
-    await ApproovService.initialize('', 'reinit-c');
+    await ApproovService.initialize('', 'test-c');
 
     expect(await ApproovService.isInitialized(), true);
     expect(await ApproovService.isApproovEnabled(), false);
@@ -557,7 +551,7 @@ void main() {
       }
     };
 
-    await ApproovService.initialize('real-config-3', 'reinit-d');
+    await ApproovService.initialize('real-config-3', 'test-d');
 
     expect(await ApproovService.isInitialized(), true);
     expect(await ApproovService.isApproovEnabled(), true);
@@ -598,7 +592,7 @@ void main() {
     // so the flags alone cannot distinguish "never asked" from "asked, then
     // overridden". The *Consulted flags are what actually prove the mutator
     // was skipped entirely.
-    await ApproovService.initialize('', 'reinit-e');
+    await ApproovService.initialize('', 'test-e');
     final mutator = _AlwaysAllowMutator();
     ApproovService.setServiceMutator(mutator);
     addTearDown(() => ApproovService.setServiceMutator(null));
@@ -635,7 +629,7 @@ void main() {
     // still route through the mutator as before, so the bypass-mode check
     // is not accidentally short-circuiting (or inverted to always
     // short-circuit) regardless of configuration.
-    await ApproovService.initialize('real-config-4', 'reinit-f');
+    await ApproovService.initialize('real-config-4', 'test-f');
     final mutator = _AlwaysAllowMutator();
     ApproovService.setServiceMutator(mutator);
     addTearDown(() => ApproovService.setServiceMutator(null));
@@ -668,7 +662,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-precheck');
+      await ApproovService.initialize('', 'test-precheck');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -690,7 +684,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getdeviceid');
+      await ApproovService.initialize('', 'test-getdeviceid');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -712,7 +706,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-setdevkey');
+      await ApproovService.initialize('', 'test-setdevkey');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -736,7 +730,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-fetchtoken');
+      await ApproovService.initialize('', 'test-fetchtoken');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -760,7 +754,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getmessagesignature');
+      await ApproovService.initialize('', 'test-getmessagesignature');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -784,7 +778,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getaccountmessagesignature');
+      await ApproovService.initialize('', 'test-getaccountmessagesignature');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -808,7 +802,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-fetchsecurestring');
+      await ApproovService.initialize('', 'test-fetchsecurestring');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -832,7 +826,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-fetchcustomjwt');
+      await ApproovService.initialize('', 'test-fetchcustomjwt');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -856,7 +850,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-getpins');
+      await ApproovService.initialize('', 'test-getpins');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -885,7 +879,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-setdatahash');
+      await ApproovService.initialize('', 'test-setdatahash');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -912,7 +906,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-substitutequeryparam');
+      await ApproovService.initialize('', 'test-substitutequeryparam');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -936,13 +930,8 @@ void main() {
       expect(bgCalls, isEmpty);
     });
 
-    test('prefetch() is obsolete and never attempts a platform-channel call',
+    test('getLastARC() returns "" in bypass mode without a platform call',
         () async {
-      // prefetch() is now unconditionally a no-op (matching the rest of the
-      // Approov service layer family, e.g. approov-service-retrofit and
-      // approov-service-urlsession) - this is no longer bypass-mode-specific
-      // behavior, so this test only needs to cover the empty-config case;
-      // the equivalent real-config case is covered below.
       final fgCalls = <MethodCall>[];
       final bgCalls = <MethodCall>[];
       fgHandler = (call) async {
@@ -954,42 +943,7 @@ void main() {
         return null;
       };
 
-      await ApproovService.initialize('', 'reinit-prefetch');
-      fgCalls.clear();
-      bgCalls.clear();
-
-      // ignore: deprecated_member_use_from_same_package
-      ApproovService.prefetch();
-      await Future<void>.delayed(Duration.zero);
-
-      expect(fgCalls, isEmpty,
-          reason: 'prefetch() is obsolete and must never reach the '
-              'platform channel');
-      expect(bgCalls, isEmpty);
-    });
-
-    test(
-        'getLastARC() already degrades to "" in bypass mode (no new guard needed)',
-        () async {
-      // getLastARC() calls getPins() internally, which now returns {} in
-      // bypass mode (see the getPins test above). With no pinned hostname
-      // available, getLastARC() takes its normal "no host pinning
-      // information available" return branch - it never even reaches its
-      // own pre-existing broad try/catch fallback. This test pins down that
-      // exact behavior end-to-end through the public API, complementing the
-      // code-reading confirmation in the task report.
-      final fgCalls = <MethodCall>[];
-      final bgCalls = <MethodCall>[];
-      fgHandler = (call) async {
-        fgCalls.add(call);
-        return null;
-      };
-      bgHandler = (call) async {
-        bgCalls.add(call);
-        return null;
-      };
-
-      await ApproovService.initialize('', 'reinit-getlastarc');
+      await ApproovService.initialize('', 'test-getlastarc');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -997,9 +951,7 @@ void main() {
 
       expect(arc, '');
       expect(fgCalls, isEmpty);
-      expect(bgCalls, isEmpty,
-          reason: 'getLastARC must not reach the platform channel in bypass '
-              'mode - getPins already short-circuits before it would');
+      expect(bgCalls, isEmpty);
     });
 
     test(
@@ -1040,7 +992,7 @@ void main() {
         await server.close(force: true);
       });
 
-      await ApproovService.initialize('', 'reinit-e2e-loopback');
+      await ApproovService.initialize('', 'test-e2e-loopback');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1096,7 +1048,7 @@ void main() {
   group('Task 9 fix: protected-mode counter-tests (C1 regression)', () {
     // These are the counter-tests C2 identified as missing: every guard
     // added for Task 9 was only ever exercised in bypass mode, which is
-    // exactly how the C1 regression (fetchToken()/prefetch() misfiring in
+    // exactly how the C1 regression (fetchToken() misfiring in
     // PROTECTED mode) shipped undetected. Each test here initializes with a
     // REAL config and confirms the guarded method still actually reaches
     // the platform channel, rather than incorrectly short-circuiting as if
@@ -1116,7 +1068,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-fetchtoken-protected');
+          'real-config', 'test-fetchtoken-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1126,7 +1078,7 @@ void main() {
       // this test only needs to confirm the call reaches the platform
       // channel rather than being rejected as if in bypass mode, so it is
       // fired and the event loop is pumped, matching the style of the
-      // fire-and-forget prefetch() tests elsewhere in this file.
+      // fire-and-forget tests elsewhere in this file.
       unawaited(ApproovService.fetchToken('https://example.com/api')
           .catchError((_) => ''));
       await Future<void>.delayed(Duration.zero);
@@ -1142,43 +1094,12 @@ void main() {
       );
     });
 
-    test('prefetch() remains a no-op even with a real config initialization',
-        () async {
-      // Confirms prefetch()'s obsolescence is unconditional - not merely a
-      // bypass-mode guard that could regress into a C1-style "only checked
-      // in one mode" bug. A real, valid configuration must not cause it to
-      // start reaching for the platform channel again.
-      final fgCalls = <MethodCall>[];
-      final bgCalls = <MethodCall>[];
-      fgHandler = (call) async {
-        fgCalls.add(call);
-        return null;
-      };
-      bgHandler = (call) async {
-        bgCalls.add(call);
-        return null;
-      };
-
-      await ApproovService.initialize(
-          'real-config', 'reinit-prefetch-protected');
-      fgCalls.clear();
-      bgCalls.clear();
-
-      // ignore: deprecated_member_use_from_same_package
-      ApproovService.prefetch();
-      await Future<void>.delayed(Duration.zero);
-
-      expect(fgCalls, isEmpty,
-          reason: 'prefetch() is obsolete and must never reach the '
-              'platform channel, in bypass mode or protected mode');
-      expect(bgCalls, isEmpty);
-    });
   });
 
   group('Task 9b: protected-mode counter-tests for remaining bypass guards',
       () {
-    // These cover the remaining Task 9 guards that, like fetchToken() and
-    // prefetch() before the tests above were added, were only ever
+    // These cover the remaining Task 9 guards that, like fetchToken()
+    // before the tests above were added, were only ever
     // exercised in bypass mode - exactly how the C1 regression shipped
     // undetected. Each test here initializes with a REAL config and
     // confirms the guarded method still actually reaches the platform
@@ -1201,14 +1122,14 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-precheck-protected');
+          'real-config', 'test-precheck-protected');
       fgCalls.clear();
       bgCalls.clear();
 
       // precheck() waits on a Completer that only a genuine platform
       // "response" callback would resolve, which this simple mock never
       // sends (the root-isolate path taken in this test environment - see
-      // the fetchToken()/prefetch() tests above), so it must not be awaited
+      // the fetchToken() tests above), so it must not be awaited
       // to completion here; only that it reaches the platform channel
       // rather than being rejected as if in bypass mode matters.
       unawaited(ApproovService.precheck().catchError((_) {}));
@@ -1240,7 +1161,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getdeviceid-protected');
+          'real-config', 'test-getdeviceid-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1277,7 +1198,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-setdevkey-protected');
+          'real-config', 'test-setdevkey-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1299,7 +1220,9 @@ void main() {
       final bgCalls = <MethodCall>[];
       fgHandler = (call) async {
         fgCalls.add(call);
-        if (call.method == 'getMessageSignature') return 'base64-signature';
+        if (call.method == 'getAccountMessageSignature') {
+          return 'base64-signature';
+        }
         return null;
       };
       bgHandler = (call) async {
@@ -1308,16 +1231,17 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getmessagesignature-protected');
+          'real-config', 'test-getmessagesignature-protected');
       fgCalls.clear();
       bgCalls.clear();
 
+      // ignore: deprecated_member_use_from_same_package
       final signature =
           await ApproovService.getMessageSignature('hello-message');
 
       expect(
         fgCalls.map((c) => c.method),
-        contains('getMessageSignature'),
+        contains('getAccountMessageSignature'),
         reason: 'a real configuration must still reach the platform channel '
             'for getMessageSignature - the bypass-mode guard must not '
             'misfire while a genuine initialization is settled (the C1 '
@@ -1344,7 +1268,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getaccountmessagesignature-protected');
+          'real-config', 'test-getaccountmessagesignature-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1377,7 +1301,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-fetchsecurestring-protected');
+          'real-config', 'test-fetchsecurestring-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1414,7 +1338,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-fetchcustomjwt-protected');
+          'real-config', 'test-fetchcustomjwt-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1456,7 +1380,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getpins-protected');
+          'real-config', 'test-getpins-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1492,7 +1416,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-setdatahash-protected');
+          'real-config', 'test-setdatahash-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1523,7 +1447,7 @@ void main() {
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-substitutequeryparam-protected');
+          'real-config', 'test-substitutequeryparam-protected');
       fgCalls.clear();
       bgCalls.clear();
 
@@ -1558,9 +1482,8 @@ void main() {
               'coincidental');
     });
 
-    test(
-        'getLastARC() proceeds past the getPins short-circuit and reaches '
-        'the token-fetch path after a real config initialization', () async {
+    test('getLastARC() makes no platform call after a real initialization',
+        () async {
       final fgCalls = <MethodCall>[];
       final bgCalls = <MethodCall>[];
       fgHandler = (call) async {
@@ -1569,53 +1492,17 @@ void main() {
       };
       bgHandler = (call) async {
         bgCalls.add(call);
-        switch (call.method) {
-          case 'getPins':
-            return {
-              'example.com': ['pin-sha256-value']
-            };
-          case 'waitForFetchValue':
-            return {
-              'TokenFetchStatus': 'SUCCESS',
-              'Token': 'test-arc-token',
-              'ARC': 'test-arc-value',
-              'ConfigEpoch': 1,
-            };
-          default:
-            return null;
-        }
+        return null;
       };
 
       await ApproovService.initialize(
-          'real-config', 'reinit-getlastarc-protected');
+          'real-config', 'test-getlastarc-protected');
       fgCalls.clear();
       bgCalls.clear();
 
-      // Unlike fetchToken()/precheck() above, getLastARC() uses
-      // _fetchApproovTokenNoCallback internally, which always waits via the
-      // background "waitForFetchValue" mechanism regardless of isolate, so
-      // (with a properly-shaped mock response) it resolves normally and can
-      // be awaited to completion here.
-      final arc = await ApproovService.getLastARC();
-
-      expect(
-        fgCalls.map((c) => c.method),
-        contains('fetchApproovToken'),
-        reason: 'a real configuration with pin data available must still '
-            'reach the token-fetch path via fetchApproovToken - the '
-            'getPins-derived short-circuit must not misfire while a '
-            'genuine initialization is settled (the C1 regression shape)',
-      );
-      expect(
-        bgCalls.map((c) => c.method),
-        containsAll(['getPins', 'waitForFetchValue']),
-        reason: 'getLastARC must consult getPins for pinned hosts and then '
-            'wait for the token fetch result via the background channel',
-      );
-      expect(arc, 'test-arc-value',
-          reason: 'getLastARC must return the real ARC value from the '
-              'token fetch result rather than the "" it would return if it '
-              'incorrectly took the no-pinning-information short-circuit');
+      expect(await ApproovService.getLastARC(), '');
+      expect(fgCalls, isEmpty);
+      expect(bgCalls, isEmpty);
     });
   });
   test('the user property reports the service layer name and version', () async {
