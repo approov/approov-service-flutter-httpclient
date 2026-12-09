@@ -9,10 +9,8 @@ import 'package:approov_service_flutter_httpclient/src/structured_fields.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-// Logger's static listener API is how the level of a service-layer log line can be
-// asserted: for a skip that leaves a placeholder in the request, the log is the only
-// evidence the decision was taken.
-import 'package:logger/logger.dart';
+
+import 'support/loopback_client.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -227,7 +225,7 @@ void main() {
       }
     };
 
-    await ApproovService.initialize('test-config', 'reinit-account');
+    await ApproovService.initialize('test-config', 'test-account');
     final signature = await ApproovService.getAccountMessageSignature(message);
 
     expect(signature, 'account-signature');
@@ -256,7 +254,7 @@ void main() {
       }
     };
 
-    await ApproovService.initialize('test-config', 'reinit-fallback');
+    await ApproovService.initialize('test-config', 'test-fallback');
     final signature = await ApproovService.getAccountMessageSignature(message);
 
     expect(signature, 'legacy-signature');
@@ -286,7 +284,7 @@ void main() {
   test('service layer omits trace header when disabled', () {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovTraceIDHeader(null);
+    ApproovService.setTraceIDHeader(null);
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
       headers,
@@ -303,7 +301,7 @@ void main() {
   test('null token prefix is treated as no prefix', () {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('X-Approov-Token', null);
+    ApproovService.setTokenHeader('X-Approov-Token', null);
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
       headers,
@@ -316,14 +314,12 @@ void main() {
     expect(mutations.tokenHeaderKey, 'X-Approov-Token');
   });
 
-  test('NO_APPROOV_SERVICE omits the token header when the fallback is off',
+  test('NO_APPROOV_SERVICE sends an empty token header when the flag is off',
       () async {
-    // TESTING_REQUIREMENTS §2 "Missing Artifacts Fallback": empty token values must be omitted,
-    // never sent as an empty-valued header. Status evidence belongs behind
-    // setUseApproovStatusIfNoToken(true) instead.
+    // the empty token header is the evidence that Approov processing occurred
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('Approov-Token', null);
+    ApproovService.setTokenHeader('Approov-Token', null);
     expect(ApproovService.getUseApproovStatusIfNoToken(), isFalse);
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
@@ -332,16 +328,14 @@ void main() {
       mutations,
     );
 
-    expect(headers.containsKey('Approov-Token'), isFalse);
-    expect(mutations.tokenHeaderKey, isNull);
+    expect(headers['Approov-Token'], '');
+    expect(mutations.tokenHeaderKey, 'Approov-Token');
   });
 
-  test('NO_APPROOV_SERVICE never emits a prefix-only token header', () async {
-    // with a prefix configured and the fallback off, the header must still be absent rather than
-    // carrying a bare "Bearer " value.
+  test('NO_APPROOV_SERVICE sends the prefix with an empty token', () async {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('Approov-Token', 'Bearer ');
+    ApproovService.setTokenHeader('Approov-Token', 'Bearer ');
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
       headers,
@@ -349,14 +343,14 @@ void main() {
       mutations,
     );
 
-    expect(headers.containsKey('Approov-Token'), isFalse);
-    expect(mutations.tokenHeaderKey, isNull);
+    expect(headers['Approov-Token'], 'Bearer ');
+    expect(mutations.tokenHeaderKey, 'Approov-Token');
   });
 
   test('NO_APPROOV_SERVICE carries the status when the fallback is enabled', () async {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('Approov-Token', 'Bearer ');
+    ApproovService.setTokenHeader('Approov-Token', 'Bearer ');
     ApproovService.setUseApproovStatusIfNoToken(true);
     addTearDown(() => ApproovService.setUseApproovStatusIfNoToken(false));
 
@@ -374,22 +368,18 @@ void main() {
     expect(mutations.traceIDHeaderKey, isNull);
   });
 
-  test('MITM_DETECTED injects the status only when a mutator allows it',
-      () async {
-    // The default mutator throws for MITM_DETECTED, so this header value is only
-    // ever reachable through a custom mutator that deliberately returns true.
-    // The injection path itself must remain intact for that case.
+  test('MITM_DETECTED sends the status only when the flag is on', () async {
     final headers = <String, String>{};
     final mutations = ApproovRequestMutations();
-    ApproovService.setApproovHeader('Approov-Token', null);
+    ApproovService.setTokenHeader('Approov-Token', null);
 
     ApproovService.applyTokenFetchResultHeadersForTesting(
       headers,
       _mitmDetectedFetchResult(),
       mutations,
     );
-    expect(headers.containsKey('Approov-Token'), isFalse,
-        reason: 'with the fallback off no header is emitted at all');
+    expect(headers['Approov-Token'], '',
+        reason: 'with the flag off the token header is empty');
 
     ApproovService.setUseApproovStatusIfNoToken(true);
     addTearDown(() => ApproovService.setUseApproovStatusIfNoToken(false));
@@ -402,7 +392,7 @@ void main() {
   });
 
   test('an empty secure string leaves the header placeholder in place', () async {
-    // TESTING_REQUIREMENTS §2 "Missing Artifacts Fallback": an empty secure string is not a value.
+    // An empty secure string is not a value.
     // Substituting it would leave an empty (or prefix-only) header where the app put a placeholder, so
     // the backend loses both the secret and the evidence of what was meant to be there.
     final observedHeaders = <String, List<String>>{};
@@ -455,7 +445,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-empty-secure-string');
+    await ApproovService.initialize('test-config', 'test-empty-secure-string');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.addSubstitutionHeader('X-Api-Key', 'Bearer ');
     addTearDown(() => ApproovService.removeSubstitutionHeader('X-Api-Key'));
@@ -464,10 +454,10 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
     final response = await client.get(
-      Uri.parse('http://${server.address.host}:${server.port}/'),
+      Uri.parse('https://${server.address.host}:${server.port}/'),
       headers: {'X-Api-Key': 'Bearer placeholder-key'},
     );
 
@@ -479,8 +469,7 @@ void main() {
   test('a SUCCESS fetch with no token does not add signing headers', () async {
     // Both signing artifacts come from the token: install signing is verified against the public key
     // inside it, account signing uses its `mskid` claim. A SUCCESS with an empty token has neither, so
-    // signature headers would be unverifiable by any backend (TESTING_REQUIREMENTS §2 "Missing
-    // Artifacts Fallback").
+    // signature headers would be unverifiable by any backend.
     final observedHeaders = <String, List<String>>{};
     final calls = <String>[];
 
@@ -525,7 +514,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-empty-token-signing');
+    await ApproovService.initialize('test-config', 'test-empty-token-signing');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.enableMessageSigning(
       defaultFactory: SignatureParametersFactory()
@@ -539,10 +528,10 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
     final response = await client
-        .get(Uri.parse('http://${server.address.host}:${server.port}/'));
+        .get(Uri.parse('https://${server.address.host}:${server.port}/'));
 
     expect(response.statusCode, 200);
     expect(observedHeaders.containsKey('signature'), isFalse,
@@ -609,7 +598,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-signing-fail-open');
+    await ApproovService.initialize('test-config', 'test-signing-fail-open');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.enableMessageSigning(
       defaultFactory: SignatureParametersFactory()
@@ -622,11 +611,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     final response =
-        await client.get(Uri.parse('http://127.0.0.1:${server.port}/signed'));
+        await client.get(Uri.parse('https://127.0.0.1:${server.port}/signed'));
 
     expect(response.statusCode, 200);
     expect(response.body, 'ok');
@@ -688,7 +677,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-install-fail-open');
+    await ApproovService.initialize('test-config', 'test-install-fail-open');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.enableMessageSigning(
       defaultFactory: SignatureParametersFactory()
@@ -701,11 +690,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     final response =
-        await client.get(Uri.parse('http://127.0.0.1:${server.port}/signed'));
+        await client.get(Uri.parse('https://127.0.0.1:${server.port}/signed'));
 
     expect(response.statusCode, 200);
     expect(observedHeaders['approov-token'], ['approov-token']);
@@ -759,11 +748,11 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-digest-required');
+    await ApproovService.initialize('test-config', 'test-digest-required');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     // A GET has no body, so a REQUIRED body digest cannot be generated. This
     // is one of the two deliberate fail-closed signing conditions
-    // (TESTING_REQUIREMENTS.md section 5): the request must abort, not go out
+    // the request must abort, not go out
     // unsigned.
     ApproovService.enableMessageSigning(
       defaultFactory: SignatureParametersFactory()
@@ -778,11 +767,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     await expectLater(
-      client.get(Uri.parse('http://127.0.0.1:${server.port}/signed')),
+      client.get(Uri.parse('https://127.0.0.1:${server.port}/signed')),
       throwsA(anyOf(isA<ApproovException>(), isA<Exception>())),
     );
     expect(serverSawRequest, false,
@@ -836,7 +825,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-bad-alg');
+    await ApproovService.initialize('test-config', 'test-bad-alg');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     // The second deliberate fail-closed signing condition: a misconfigured
     // (unsupported) algorithm must abort rather than silently disable signing.
@@ -847,11 +836,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     await expectLater(
-      client.get(Uri.parse('http://127.0.0.1:${server.port}/signed')),
+      client.get(Uri.parse('https://127.0.0.1:${server.port}/signed')),
       throwsA(anyOf(isA<ApproovException>(), isA<Exception>())),
     );
     expect(serverSawRequest, false,
@@ -859,9 +848,9 @@ void main() {
             'request reaches the network');
   });
 
-  test('missing signing algorithm aborts the request (fail-closed)',
+  test('missing signing algorithm signs with the factory algorithms',
       () async {
-    var serverSawRequest = false;
+    List<String>? signatureSeen;
     channelHandler = (MethodCall call) async {
       switch (call.method) {
         case 'setUserProperty':
@@ -888,6 +877,8 @@ void main() {
             null,
           );
           return null;
+        case 'getAccountMessageSignature':
+          return 'YWNjb3VudC1zaWduYXR1cmU=';
         default:
           return null;
       }
@@ -896,7 +887,7 @@ void main() {
 
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final serverSubscription = server.listen((request) async {
-      serverSawRequest = true;
+      signatureSeen = request.headers['signature'];
       request.response.statusCode = 200;
       await request.response.close();
     });
@@ -905,10 +896,10 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-missing-alg');
+    await ApproovService.initialize('test-config', 'test-missing-alg');
     ApproovService.setServiceMutator(_SkipPinningMutator());
-    // Parameters carrying no algorithm identifier at all must fail closed too, not
-    // fall back to a default or silently proceed unsigned.
+    // Parameters carrying no algorithm identifier sign with the algorithms of the
+    // factory, which is the account signature for a bare factory.
     ApproovService.enableMessageSigning(
         defaultFactory: _MissingAlgFactory());
 
@@ -916,16 +907,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
-    await expectLater(
-      client.get(Uri.parse('http://127.0.0.1:${server.port}/signed')),
-      throwsA(anyOf(isA<ApproovException>(), isA<Exception>())),
-    );
-    expect(serverSawRequest, false,
-        reason: 'a missing signing algorithm must abort before the '
-            'request reaches the network');
+    await client.get(Uri.parse('https://127.0.0.1:${server.port}/signed'));
+    expect(signatureSeen, ['account=:YWNjb3VudC1zaWduYXR1cmU=:']);
   });
 
   test('multi-value header adds are preserved in the signing context', () async {
@@ -993,7 +979,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-staged-headers');
+    await ApproovService.initialize('test-config', 'test-staged-headers');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.enableMessageSigning(defaultFactory: factory);
 
@@ -1001,9 +987,9 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
-    await client.get(Uri.parse('http://127.0.0.1:${server.port}/staged'));
+    await client.get(Uri.parse('https://127.0.0.1:${server.port}/staged'));
     return seen;
   }
 
@@ -1042,15 +1028,9 @@ void main() {
             'matching what the signature actually covers');
   });
 
-  test('a mutator-allowed substitution skip is logged at error level', () async {
-    // The placeholder travels where a credential belongs and no exception is
-    // raised, so this log is the only evidence the decision was taken
-    // (TESTING_REQUIREMENTS.md section 3). Asserting the level matters: the default
-    // logging level is WARNING, so a debug or info line would be invisible.
-    final captured = <LogEvent>[];
-    void listener(LogEvent event) => captured.add(event);
-    Logger.addLogListener(listener);
-    addTearDown(() => Logger.removeLogListener(listener));
+  test('a failed secure string fetch writes its status in place of the value',
+      () async {
+    // the status is the evidence for the backend of why no secure string was sent
 
     channelHandler = (MethodCall call) async {
       switch (call.method) {
@@ -1061,8 +1041,6 @@ void main() {
             fgChannel.name,
             fgChannel.codec.encodeMethodCall(MethodCall('response', {
               'TransactionID': args['transactionID'],
-              // REJECTED would fail the request under the default policy; the
-              // custom mutator below overrides that and lets it through.
               'TokenFetchStatus': 'REJECTED',
               'Token': '',
               'SecureString': null,
@@ -1084,7 +1062,7 @@ void main() {
     };
     bgChannelHandler = (MethodCall call) async => null;
 
-    await ApproovService.initialize('test-config', 'reinit-skip-logging');
+    await ApproovService.initialize('test-config', 'test-skip-logging');
     ApproovService.setServiceMutator(_AllowSkipMutator());
     addTearDown(() => ApproovService.setServiceMutator(null));
 
@@ -1092,16 +1070,7 @@ void main() {
         Uri.parse('https://example.com/resource?api_key=placeholder-value'),
         'api_key');
 
-    expect(rewritten.queryParameters['api_key'], 'placeholder-value',
-        reason: 'the mutator declined, so the placeholder must survive');
-    final errors = captured
-        .where((event) => event.level == Level.error)
-        .map((event) => event.message.toString())
-        .where((message) => message.contains('query substitution for api_key'))
-        .toList();
-    expect(errors, isNotEmpty,
-        reason: 'a skip that leaves the placeholder on a failing status must be '
-            'logged at error level, since nothing else records it');
+    expect(rewritten.queryParameters['api_key'], 'REJECTED');
   });
 
   test('token binding hash is set (and awaited) before the token fetch',
@@ -1157,7 +1126,7 @@ void main() {
       await server.close(force: true);
     });
 
-    await ApproovService.initialize('test-config', 'reinit-binding');
+    await ApproovService.initialize('test-config', 'test-binding');
     ApproovService.setServiceMutator(_SkipPinningMutator());
     ApproovService.setBindingHeader('Authorization');
 
@@ -1165,11 +1134,11 @@ void main() {
     HttpOverrides.global = null;
     addTearDown(() => HttpOverrides.global = previousHttpOverrides);
 
-    final client = ApproovClient();
+    final client = loopbackClient(server);
     addTearDown(client.close);
 
     final response = await client.get(
-      Uri.parse('http://127.0.0.1:${server.port}/bound'),
+      Uri.parse('https://127.0.0.1:${server.port}/bound'),
       headers: {'Authorization': 'Bearer user-token'},
     );
 
@@ -1178,7 +1147,7 @@ void main() {
         sequence, ['setDataHashInToken-complete', 'fetchApproovToken-start'],
         reason: 'the binding hash must reach native (awaited) before the '
             'token fetch starts, or the pay claim can be missing from the '
-            'issued token (TESTING_REQUIREMENTS.md section 2, Token Binding)');
+            'issued token');
   });
 }
 
@@ -1269,7 +1238,6 @@ ApproovTokenFetchResult _successfulFetchResult({required String traceID}) {
     loggableToken: 'trace-loggable',
     traceID: traceID,
     requestURL: 'https://api.example.com',
-    proceedOnNetworkFail: false,
     useApproovStatusIfNoToken: false,
   );
 }
@@ -1287,8 +1255,6 @@ ApproovTokenFetchResult _mitmDetectedFetchResult() {
     loggableToken: '',
     traceID: '',
     requestURL: 'https://api.example.com',
-    // ignore: deprecated_member_use_from_same_package
-    proceedOnNetworkFail: false,
     useApproovStatusIfNoToken: false,
   );
 }
@@ -1306,8 +1272,6 @@ ApproovTokenFetchResult _noApproovServiceFetchResult() {
     loggableToken: '',
     traceID: '',
     requestURL: 'https://api.example.com',
-    // ignore: deprecated_member_use_from_same_package
-    proceedOnNetworkFail: false,
     useApproovStatusIfNoToken: false,
   );
 }

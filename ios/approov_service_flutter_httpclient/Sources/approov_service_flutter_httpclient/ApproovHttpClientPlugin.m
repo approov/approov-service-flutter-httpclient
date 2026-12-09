@@ -155,8 +155,7 @@ static const NSTimeInterval FETCH_CERTIFICATES_TIMEOUT = 3;
     // handler must still be called: returning without invoking it leaves URLSession
     // waiting for a disposition and the certificate fetch stalls until it times out.
     // Default handling hands the challenge back to the system, which is the valid
-    // fallback disposition (TESTING_REQUIREMENTS §4 "Authentication Challenge
-    // Dispositions Must Be Valid"). Never NSURLSessionAuthChallengeUseCredential with a
+    // fallback disposition. Never use NSURLSessionAuthChallengeUseCredential with a
     // nil credential, which is undefined behaviour per Apple's documentation.
     if (![challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
         completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
@@ -493,10 +492,8 @@ static BOOL ApproovHttpClientIsEnabled(void) {
                 return;
             }
             if (!sdkInitialized) {
-                // a matching-parameter re-initialization: the SDK reports it was
-                // already initialized (NO return with no error), which is treated
-                // as success (TESTING_REQUIREMENTS.md section 1, "Same Config
-                // Re-initialization"; matches approov-service-okhttp)
+                // the SDK is already initialized with the same parameters (NO return with no error),
+                // which is treated as success
                 NSLog(@"ApproovService: Approov SDK already initialized");
             }
         }
@@ -513,11 +510,30 @@ static BOOL ApproovHttpClientIsEnabled(void) {
         result([NSNumber numberWithInt:_configEpoch]);
     } else if ([@"getDeviceID" isEqualToString:call.method]) {
         result([Approov getDeviceID]);
+    } else if ([@"getServerAdjustedCurrentTimeMS" isEqualToString:call.method]) {
+        @try {
+            result(@([Approov getServerAdjustedCurrentTimeMS]));
+        }
+        @catch (NSException *exception) {
+            result([FlutterError errorWithCode:@"Approov.getServerAdjustedCurrentTimeMS"
+                                       message:exception.reason
+                                       details:nil]);
+        }
     } else if ([@"getPins" isEqualToString:call.method]) {
         result([Approov getPins:call.arguments[@"pinType"]]);
     } else if ([@"setDataHashInToken" isEqualToString:call.method]) {
         [Approov setDataHashInToken:call.arguments[@"data"]];
         result(nil);
+    } else if ([@"setInstallAttrsInToken" isEqualToString:call.method]) {
+        @try {
+            [Approov setInstallAttrsInToken:call.arguments[@"attrs"]];
+            result(nil);
+        }
+        @catch (NSException *exception) {
+            result([FlutterError errorWithCode:@"Approov.setInstallAttrsInToken"
+                                       message:exception.reason
+                                       details:nil]);
+        }
     } else if ([@"setDevKey" isEqualToString:call.method]) {
         [Approov setDevKey:call.arguments[@"devKey"]];
         result(nil);
@@ -553,8 +569,15 @@ static BOOL ApproovHttpClientIsEnabled(void) {
                                        details:nil]);
         }
     } else if ([@"setUserProperty" isEqualToString:call.method]) {
-        [Approov setUserProperty:call.arguments[@"property"]];
-        result(nil);
+        @try {
+            [Approov setUserProperty:call.arguments[@"property"]];
+            result(nil);
+        }
+        @catch (NSException *exception) {
+            result([FlutterError errorWithCode:@"Approov.setUserProperty"
+                                       message:exception.reason
+                                       details:nil]);
+        }
     } else if ([@"fetchHostCertificates" isEqualToString:call.method]) {
         NSString *urlString = call.arguments[@"url"];
         NSURL *url = [NSURL URLWithString:urlString];
