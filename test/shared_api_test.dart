@@ -92,10 +92,22 @@ void main() {
     await ApproovService.initialize('config');
     calls.clear();
 
-    await ApproovService.setInstallAttributes('signed-jwt');
+    final logged = <String>[];
+    void listener(OutputEvent event) => logged.add('${event.origin.message}');
+    Logger.addOutputListener(listener);
+    addTearDown(() => Logger.removeOutputListener(listener));
+    ApproovService.setLoggingLevel(ApproovLogLevel.DEBUG);
+    const attrs = 'eyJhbGciOiJFUzI1NiJ9.eyJhdHRyIjoidmFsdWUifQ.c2lnbmF0dXJl';
+
+    await ApproovService.setInstallAttributes(attrs);
 
     expect(calls.single.method, 'setInstallAttrsInToken');
-    expect((calls.single.arguments as Map)['attrs'], 'signed-jwt');
+    expect((calls.single.arguments as Map)['attrs'], attrs);
+    expect(logged.where((line) => line.contains('setInstallAttrsInToken args=')),
+        isNotEmpty);
+    for (final line in logged) {
+      expect(line, isNot(contains('eyJ')));
+    }
   });
 
   test('setInstallAttributes fails before initialize and in bypass mode',

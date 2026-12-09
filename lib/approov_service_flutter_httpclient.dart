@@ -298,6 +298,7 @@ class ApproovService {
       "measurementconfig",
       "loggabletoken",
       "traceid",
+      "attrs",
     ];
     for (final field in sensitiveFields) {
       if (lowerKey.contains(field)) return true;
