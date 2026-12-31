@@ -39,6 +39,8 @@ The package brings in the Approov SDK 3.7.0 for [Android](https://github.com/app
 
 ### Android
 
+The Approov SDK is in the Approov Maven repository, `https://maven.approov.io`, not on Maven Central. The package adds this repository to the Gradle build of your app. If your `settings.gradle` file sets `repositoriesMode`, add the repository there yourself.
+
 The package supports Android 6.0 (API level 23) and later. Set `minSdk` to 23 or more in `android/app/build.gradle`. The package adds the `INTERNET` and `ACCESS_NETWORK_STATE` permissions to your app manifest.
 
 If the manifest merge reports a conflict on `application@label`, add `tools:replace="android:label"` to the `<application>` element in `android/app/src/main/AndroidManifest.xml`. The `tools` prefix needs `xmlns:tools="http://schemas.android.com/tools"` on the `<manifest>` element.

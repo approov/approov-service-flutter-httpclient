@@ -14,6 +14,13 @@ buildscript {
 
 rootProject.allprojects {
     repositories {
+        // io.approov packages come only from here, never from Maven Central
+        exclusiveContent {
+            forRepository {
+                maven { url "https://maven.approov.io" }
+            }
+            filter { includeGroup "io.approov" }
+        }
         google()
         mavenCentral()
     }
